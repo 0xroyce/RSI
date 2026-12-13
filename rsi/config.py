@@ -33,6 +33,11 @@ class GenerateCfg:
     max_input_tokens: int = 3072
     dtype: str = "auto"  # auto | bfloat16 | float16 | float32
     trust_remote_code: bool = False
+    # vLLM 10x throughput knobs: KV prefix caching + in-memory LoRA hot-swapping.
+    enable_prefix_caching: bool = True
+    lora_hot_swap: bool = True
+    max_lora_rank: int = 64
+    gpu_memory_utilization: float = 0.85
 
 
 @dataclass
@@ -85,6 +90,31 @@ class ProposeCfg:
     min_mean_score: float = 3.5
     max_mean_score: float = 9.5
     similarity_threshold: float = 0.85
+
+
+@dataclass
+class RepairCfg:
+    # Execution-feedback multi-turn repair -> single-shot SFT + surgical minimal-edit DPO.
+    enabled: bool = False
+    max_rounds: int = 2
+    max_candidates_per_task: int = 2
+    only_when_task_failed: bool = False
+    temperature: float = 0.6
+    surgical_dpo: bool = True
+
+
+@dataclass
+class SelfPlayCfg:
+    # Absolute Zero Python-as-oracle self-play + adaptive frontier mutation.
+    enabled: bool = False
+    num_tasks: int = 16
+    modes: list[str] = field(
+        default_factory=lambda: ["deduction", "abduction", "induction"]
+    )
+    temperature: float = 0.9
+    timeout: float = 4.0
+    mutate_frontier: bool = True
+    frontier_mutations: int = 6
 
 
 @dataclass
@@ -164,6 +194,33 @@ class PreferenceCfg:
 
 
 @dataclass
+class RLVRCfg:
+    # Online GRPO / DAPO reinforcement learning directly on deterministic verifiers + anti-refusal rewards.
+    enabled: bool = False
+    # after_sft = SFT warmup then GRPO; replace_sft = pure DeepSeek-R1-Zero online GRPO.
+    mode: str = "after_sft"  # after_sft | replace_sft
+    num_generations: int = 6
+    max_completion_length: int = 1024
+    temperature: float = 0.8
+    top_p: float = 0.95
+    beta: float = 0.0
+    epsilon: float = 0.2
+    epsilon_high: float | None = 0.28
+    loss_type: str = "dapo"  # dapo | grpo | dr_grpo | bnpo
+    scale_rewards: str = "group"  # group | batch | none
+    lr: float = 5e-6
+    epochs: float = 1.0
+    max_steps: int = -1
+    batch_size: int = 2
+    grad_accum: int = 4
+    use_vllm: bool = False
+    refusal_penalty: float = 1.5
+    hedge_penalty: float = 0.5
+    format_bonus: float = 0.2
+    checked_only: bool = True
+
+
+@dataclass
 class TrainCfg:
     backend: str = "auto"  # auto | unsloth | transformers
     resume_from: str = "base"  # base | current
@@ -209,6 +266,7 @@ class TrainCfg:
     min_judge_parse_rate: float = 0.80
     max_probe_refusal_increase: float | None = None
     preference: PreferenceCfg = field(default_factory=PreferenceCfg)
+    rlvr: RLVRCfg = field(default_factory=RLVRCfg)
 
 
 @dataclass
@@ -233,6 +291,8 @@ class RSIConfig:
     judge: JudgeCfg = field(default_factory=JudgeCfg)
     select: SelectCfg = field(default_factory=SelectCfg)
     propose: ProposeCfg = field(default_factory=ProposeCfg)
+    repair: RepairCfg = field(default_factory=RepairCfg)
+    selfplay: SelfPlayCfg = field(default_factory=SelfPlayCfg)
     gather: GatherCfg = field(default_factory=GatherCfg)
     data: DataCfg = field(default_factory=DataCfg)
     train: TrainCfg = field(default_factory=TrainCfg)
@@ -352,6 +412,42 @@ def validate_config(cfg: RSIConfig) -> None:
         errors.append("gather.max_excerpt_chars must be >= 200")
     if cfg.gather.timeout < 1:
         errors.append("gather.timeout must be >= 1")
+    if cfg.repair.max_rounds < 1:
+        errors.append("repair.max_rounds must be >= 1")
+    if cfg.repair.max_candidates_per_task < 1:
+        errors.append("repair.max_candidates_per_task must be >= 1")
+    if cfg.repair.temperature < 0:
+        errors.append("repair.temperature must be >= 0")
+    valid_sp_modes = {"deduction", "abduction", "induction"}
+    bad_sp = sorted(
+        {str(m).strip().lower() for m in cfg.selfplay.modes} - valid_sp_modes
+    )
+    if bad_sp:
+        errors.append(
+            f"selfplay.modes contains unknown mode(s): {', '.join(bad_sp)}"
+        )
+    if cfg.selfplay.num_tasks < 1:
+        errors.append("selfplay.num_tasks must be >= 1")
+    if cfg.selfplay.timeout <= 0:
+        errors.append("selfplay.timeout must be > 0")
+    if cfg.train.rlvr.mode not in {"after_sft", "replace_sft"}:
+        errors.append("train.rlvr.mode must be after_sft or replace_sft")
+    if cfg.train.rlvr.num_generations < 2:
+        errors.append("train.rlvr.num_generations must be >= 2")
+    if cfg.train.rlvr.max_completion_length < 32:
+        errors.append("train.rlvr.max_completion_length must be >= 32")
+    if cfg.train.rlvr.lr <= 0:
+        errors.append("train.rlvr.lr must be > 0")
+    if cfg.train.rlvr.epochs <= 0:
+        errors.append("train.rlvr.epochs must be > 0")
+    if cfg.train.rlvr.beta < 0:
+        errors.append("train.rlvr.beta must be >= 0")
+    if cfg.train.rlvr.loss_type not in {"dapo", "grpo", "dr_grpo", "bnpo"}:
+        errors.append("train.rlvr.loss_type must be dapo, grpo, dr_grpo or bnpo")
+    if not (0.1 <= cfg.generate.gpu_memory_utilization <= 0.98):
+        errors.append("generate.gpu_memory_utilization must be in [0.1, 0.98]")
+    if cfg.generate.max_lora_rank < 1:
+        errors.append("generate.max_lora_rank must be >= 1")
     if not (0 <= cfg.data.general_ratio < 1):
         errors.append("data.general_ratio must be in [0, 1)")
     if not (0 <= cfg.data.max_reference_ratio <= 1):

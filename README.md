@@ -159,6 +159,7 @@ None of `HF_TOKEN` or the web search API keys are ever written into `runs/*/conf
 |---|---|---|
 | `configs/rsi.yaml` | `unsloth/Qwen3.5-4B` | Default. BF16 LoRA (attention + Gated DeltaNet projections), fixed `base` eval judge; fits 24 GB. |
 | `configs/rsi-4090.yaml` | `unsloth/Qwen3.5-4B` | RTX 4090 / 24 GB tuning: 48 tasks, 6 rollouts, batch 8 generation, batch 2 training, fixed `base` eval judge. |
+| `configs/rsi-10x.yaml` | `unsloth/Qwen3.5-4B` | **Flagship 10× RSI preset:** online GRPO/DAPO RLVR + multi-turn execution-feedback repair & surgical DPO + Absolute Zero Python self-play + persistent vLLM prefix caching & LoRA hot-swap. |
 | `configs/unguarded-qwen.yaml` | `unsloth/Qwen3.5-4B` | Guardrail-removal preset: r=64 + rsLoRA + DeltaNet modules, response-only loss, pinned `base` judge, on-policy DPO + NLL anchor (`nll_alpha: 0.2`). |
 | `configs/qwen3.8-27b.yaml` | `unsloth/Qwen3.8-27B-unsloth-bnb-4bit` | Dense 27B, 4-bit inference 16–19 GB, 256K context. Training is tight on 24 GB. |
 | `configs/qwen4.yaml` | `unsloth/Qwen4-35B-A3B` | 35B total / 3B active MoE, native 1M context. 4-bit inference 21–25 GB; 40 GB+ for training. |
@@ -261,6 +262,15 @@ gather:
   from_failures: true         # generate search queries from low-scoring tasks of prior iter
   distill_open_book: true     # open-book rollouts -> closed-book SFT/DPO distillation
 ```
+
+## 10× RSI Levers (`configs/rsi-10x.yaml`)
+
+Four high-leverage upgrades plug directly into the loop (all enabled together in [`configs/rsi-10x.yaml`](configs/rsi-10x.yaml) or selectable individually):
+
+1. **Online GRPO / DAPO RLVR (`rsi/rlvr.py` → `train.rlvr`):** Trains on-policy every optimizer step via TRL's `GRPOTrainer` (`loss_type: dapo`, `epsilon_high: 0.28`, automatic `lcm(batch_size, num_generations)` batch sizing) directly against deterministic `grade_task()` rewards + anti-refusal/anti-hedging reward shaping. Supports `mode: after_sft` (SFT warmup → GRPO) or `mode: replace_sft` (pure DeepSeek-R1-Zero online RLVR), plus standalone `python -m rsi train --grpo`.
+2. **Execution-Feedback Multi-Turn Repair → Single-Shot SFT + Surgical DPO (`rsi/repair.py` → `repair`):** Failing checked candidates get 1–3 repair rounds with non-leaking execution feedback (real Python tracebacks for code; non-leaking verification failure for exact/regex). Passing repairs are distilled back into single-shot SFT on the clean original prompt and emit minimal-edit `(PASS, FAIL)` surgical DPO pairs (`surgical_dpo.jsonl`).
+3. **Absolute Zero Python-as-Oracle Frontier Self-Play (`rsi/selfplay.py` → `selfplay`):** Proposes pure deterministic Python functions, double-executes them in a subprocess as an exact zero-hallucination oracle, derives 100%-verifiable **deduction**, **abduction**, and **induction** tasks, and runs adaptive frontier mutation (hardening 100%-solved tasks and creating stepping stones for 0%-solved tasks). Also runnable standalone via `python -m rsi selfplay`.
+4. **Zero-Merge Persistent vLLM + Prefix Caching + Shared-Prompt `n=k` + LoRA Hot-Swap (`rsi/engine.py`):** Enables `enable_prefix_caching: true`, shares prompt KV prefills across all `num_samples` rollouts via `generate_n()`, and hot-swaps between `base` (judge/baseline) and iteration LoRA adapters in memory (`LoRAEngineView` + `LoRARequest`) with `train.merge: false`—eliminating 16-bit disk merges and cold reloads mid-loop.
 
 ## Judging, selection, and calibration
 
@@ -444,11 +454,12 @@ All subcommands accept the global `--env-file PATH` and `--verbose` flags before
 ./start.sh [--env-only] [--env-file PATH]
 python -m rsi [--env-file .env] check    --config configs/rsi.yaml
 python -m rsi [--env-file .env] gather   --config configs/rsi.yaml --topics "..." --output data/gathered.jsonl [--docs-only]
-python -m rsi [--env-file .env] iterate  --config configs/rsi.yaml [--iterations N] [--push | --no-push] [--resume] [--setup-only]
+python -m rsi [--env-file .env] selfplay --config configs/rsi-10x.yaml --output data/selfplay.jsonl [--num-tasks 16]
+python -m rsi [--env-file .env] iterate  --config configs/rsi-10x.yaml [--iterations N] [--push | --no-push] [--resume] [--setup-only]
 python -m rsi [--env-file .env] eval     --config configs/rsi.yaml --model runs/.../merged --data data/eval.jsonl
 python -m rsi [--env-file .env] probe    --config configs/rsi.yaml --model runs/.../merged
 python -m rsi [--env-file .env] generate --config configs/rsi.yaml --model ... --tasks data/seed.jsonl --output out.jsonl
-python -m rsi [--env-file .env] train    --config configs/rsi.yaml --data runs/.../sft.jsonl --output runs/manual_sft [--preference]
+python -m rsi [--env-file .env] train    --config configs/rsi.yaml --data runs/.../sft.jsonl --output runs/manual_sft [--preference | --grpo]
 python -m rsi [--env-file .env] publish  --config configs/rsi.yaml --run-dir runs/rsi-qwen3.5-4b
 ```
 

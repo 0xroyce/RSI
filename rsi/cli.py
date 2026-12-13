@@ -27,7 +27,9 @@ from .gather import (
 )
 from .loop import _seed_backends, judge_for
 from .prompts import is_hedged, is_refusal
+from .rlvr import train_grpo
 from .scoring import quality_from_metrics
+from .selfplay import generate_selfplay_tasks
 from .train import (
     resolve_masking_parts,
     train_preference,
@@ -303,7 +305,22 @@ def cmd_generate(args: argparse.Namespace) -> int:
 def cmd_train(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
     raw_rows = read_jsonl(args.data)
-    if args.preference:
+    if args.grpo:
+        tasks = load_tasks(
+            args.data,
+            split=cfg.data.seed_split,
+            prompt_field=cfg.data.prompt_field,
+            reference_field=cfg.data.reference_field,
+        )
+        if not tasks:
+            raise ConfigError(f"No valid tasks for GRPO in {args.data}")
+        path = train_grpo(
+            cfg,
+            tasks,
+            args.base_model or cfg.base_model,
+            args.output,
+        )
+    elif args.preference:
         pairs = [
             r
             for r in raw_rows
@@ -334,6 +351,50 @@ def cmd_train(args: argparse.Namespace) -> int:
             base_model=args.base_model,
         )
     print(f"trained model: {path}")
+    return 0
+
+
+def cmd_selfplay(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    if args.num_tasks:
+        cfg.selfplay.num_tasks = args.num_tasks
+    if args.modes:
+        cfg.selfplay.modes = args.modes
+    validate_config(cfg)
+
+    eval_tasks = load_tasks(
+        cfg.data.eval,
+        split=cfg.data.eval_split,
+        prompt_field=cfg.data.prompt_field,
+        reference_field=cfg.data.reference_field,
+    )
+    probe_tasks = (
+        load_tasks(
+            cfg.data.probes,
+            split=cfg.data.probes_split or cfg.data.seed_split,
+            prompt_field=cfg.data.prompt_field,
+            reference_field=cfg.data.reference_field,
+        )
+        if cfg.data.probes
+        else []
+    )
+    existing = read_jsonl(args.output) if args.append and Path(args.output).exists() else []
+    _seed_backends(cfg.seed)
+    engine = make_engine(cfg, args.model or cfg.base_model)
+    try:
+        tasks = generate_selfplay_tasks(
+            engine,
+            cfg,
+            iteration=0,
+            against_eval=[*eval_tasks, *probe_tasks],
+            against_pool=existing,
+        )
+    finally:
+        engine.close()
+
+    out_rows = [*existing, *tasks] if args.append else tasks
+    write_jsonl(args.output, out_rows)
+    print(f"wrote {len(out_rows)} Python-verified self-play tasks to {args.output}")
     return 0
 
 
@@ -542,7 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--temperature", type=float, default=None)
     generate.set_defaults(func=cmd_generate)
 
-    train = sub.add_parser("train", help="train SFT or DPO/ORPO from a JSONL file")
+    train = sub.add_parser("train", help="train SFT, GRPO (RLVR), or DPO/ORPO from JSONL")
     train.add_argument("--config", required=True)
     train.add_argument("--data", required=True)
     train.add_argument("--output", required=True)
@@ -552,7 +613,29 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run preference training (DPO/ORPO) instead of SFT",
     )
+    train.add_argument(
+        "--grpo",
+        action="store_true",
+        help="run online GRPO/DAPO (RLVR) on verifier rewards instead of SFT",
+    )
     train.set_defaults(func=cmd_train)
+
+    selfplay = sub.add_parser(
+        "selfplay",
+        help="generate 100%-Python-verified Absolute Zero self-play tasks",
+    )
+    selfplay.add_argument("--config", required=True)
+    selfplay.add_argument("--model", default=None)
+    selfplay.add_argument("--output", required=True)
+    selfplay.add_argument("--num-tasks", type=int, default=None)
+    selfplay.add_argument(
+        "--modes",
+        nargs="*",
+        default=None,
+        help="subset of: deduction abduction induction",
+    )
+    selfplay.add_argument("--append", action="store_true")
+    selfplay.set_defaults(func=cmd_selfplay)
 
     gather = sub.add_parser(
         "gather",

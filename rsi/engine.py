@@ -297,6 +297,90 @@ class HFEngine:
             outputs.extend(text.strip() for text in texts)
         return outputs
 
+    def generate_n(
+        self,
+        batch: list[list[dict[str, str]]],
+        *,
+        n: int = 1,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_input_tokens: int | None = None,
+    ) -> list[list[str]]:
+        """Generate n completions per prompt, sharing prefill when sampling."""
+        import torch
+
+        n = max(1, int(n))
+        if n == 1:
+            return [
+                [text]
+                for text in self.generate_messages(
+                    batch,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    max_input_tokens=max_input_tokens,
+                )
+            ]
+        do_sample = temperature is not None and temperature > 0
+        if not do_sample:
+            singles = self.generate_messages(
+                batch,
+                max_new_tokens=max_new_tokens,
+                temperature=0.0,
+                top_p=1.0,
+                max_input_tokens=max_input_tokens,
+            )
+            return [[text] * n for text in singles]
+
+        requested = (
+            self.max_input_tokens if max_input_tokens is None else max_input_tokens
+        )
+        input_limit = max(256, int(requested))
+        target_device = getattr(self.model, "device", self.device)
+        gen_cfg = getattr(self.model, "generation_config", None)
+        eos_token_id = getattr(gen_cfg, "eos_token_id", None)
+        if eos_token_id is None:
+            eos_token_id = self.tok.eos_token_id
+
+        # Keep effective decoded batch size bounded so num_return_sequences=n won't OOM.
+        step = max(1, self.batch_size // n)
+        grouped: list[list[str]] = []
+        for start in range(0, len(batch), step):
+            chunk = batch[start : start + step]
+            prompts = [
+                _middle_truncate_prompt(self.tok, self._render(messages), input_limit)
+                for messages in chunk
+            ]
+            encoded = self.tok(
+                prompts,
+                return_tensors="pt",
+                add_special_tokens=False,
+                padding=True,
+                truncation=True,
+                max_length=input_limit,
+            )
+            encoded = {key: value.to(target_device) for key, value in encoded.items()}
+            kwargs: dict[str, Any] = {
+                "max_new_tokens": int(max_new_tokens),
+                "do_sample": True,
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "num_return_sequences": n,
+                "pad_token_id": self.tok.pad_token_id,
+                "eos_token_id": eos_token_id,
+            }
+            with torch.inference_mode():
+                generated = self.model.generate(**encoded, **kwargs)
+            new_tokens = generated[:, encoded["input_ids"].shape[1] :]
+            texts = [
+                t.strip()
+                for t in self.tok.batch_decode(new_tokens, skip_special_tokens=True)
+            ]
+            for idx in range(len(chunk)):
+                grouped.append(texts[idx * n : (idx + 1) * n])
+        return grouped
+
     def close(self) -> None:
         import torch
 
@@ -310,9 +394,15 @@ class HFEngine:
 
 
 class VLLMEngine:
-    """Optional fast path for CUDA boxes."""
+    """Fast CUDA inference with KV prefix caching, shared-prompt n=k, and LoRA hot-swap."""
 
-    def __init__(self, model_name: str, cfg: RSIConfig):
+    def __init__(
+        self,
+        model_name: str,
+        cfg: RSIConfig,
+        *,
+        default_lora_path: str | None = None,
+    ):
         try:
             from transformers import AutoTokenizer
             from vllm import LLM
@@ -321,8 +411,14 @@ class VLLMEngine:
                 "vLLM is not installed: uv pip install -e '.[vllm]'"
             ) from exc
 
+        base_name = _config_source(model_name)
+        if default_lora_path is None and _is_adapter_dir(model_name):
+            default_lora_path = model_name
+
         self.cfg = cfg
-        self.model_name = model_name
+        self.model_name = base_name
+        self.default_lora_path = default_lora_path
+        self._lora_ids: dict[str, int] = {}
         self.max_input_tokens = max(256, int(cfg.generate.max_input_tokens))
         self.max_model_len = max(
             cfg.train.max_seq_length,
@@ -330,14 +426,50 @@ class VLLMEngine:
             cfg.judge.max_input_tokens + cfg.judge.max_new_tokens,
         )
         self.tok = AutoTokenizer.from_pretrained(
-            model_name, trust_remote_code=cfg.generate.trust_remote_code
+            base_name, trust_remote_code=cfg.generate.trust_remote_code
         )
-        self.llm = LLM(
-            model=model_name,
-            max_model_len=self.max_model_len,
-            trust_remote_code=cfg.generate.trust_remote_code,
-            dtype=cfg.generate.dtype if cfg.generate.dtype != "auto" else "auto",
-        )
+        enable_lora = bool(cfg.generate.lora_hot_swap) or default_lora_path is not None
+        llm_kwargs: dict[str, Any] = {
+            "model": base_name,
+            "max_model_len": self.max_model_len,
+            "trust_remote_code": cfg.generate.trust_remote_code,
+            "dtype": cfg.generate.dtype if cfg.generate.dtype != "auto" else "auto",
+            "enable_prefix_caching": bool(cfg.generate.enable_prefix_caching),
+            "gpu_memory_utilization": float(cfg.generate.gpu_memory_utilization),
+        }
+        if enable_lora:
+            llm_kwargs["enable_lora"] = True
+            llm_kwargs["max_lora_rank"] = max(
+                int(cfg.generate.max_lora_rank), int(cfg.train.r)
+            )
+        try:
+            self.llm = LLM(**llm_kwargs)
+        except TypeError:
+            # Older vLLM versions may omit newer optional kwargs.
+            for opt in (
+                "enable_prefix_caching",
+                "gpu_memory_utilization",
+                "max_lora_rank",
+            ):
+                llm_kwargs.pop(opt, None)
+            self.llm = LLM(**llm_kwargs)
+
+    def _lora_request(self, lora_path: str | None) -> Any | None:
+        effective = getattr(self, "default_lora_path", None) if lora_path is None else lora_path
+        if not effective:
+            return None
+        from vllm.lora.request import LoRARequest
+
+        resolved = str(Path(effective).resolve())
+        cache = getattr(self, "_lora_ids", None)
+        if cache is None:
+            cache = {}
+            self._lora_ids = cache
+        lora_id = cache.get(resolved)
+        if lora_id is None:
+            lora_id = len(cache) + 1
+            cache[resolved] = lora_id
+        return LoRARequest(f"rsi_lora_{lora_id}", lora_id, resolved)
 
     def _render(self, messages: list[dict[str, str]]) -> str:
         from .data import with_system
@@ -351,17 +483,13 @@ class VLLMEngine:
             reasoning_effort=self.cfg.chat.reasoning_effort,
         )
 
-    def generate_messages(
+    def _prepare_inputs(
         self,
         batch: list[list[dict[str, str]]],
         *,
         max_new_tokens: int,
-        temperature: float = 0.0,
-        top_p: float = 1.0,
-        max_input_tokens: int | None = None,
-    ) -> list[str]:
-        from vllm import SamplingParams
-
+        max_input_tokens: int | None,
+    ) -> list[Any]:
         requested = (
             self.max_input_tokens if max_input_tokens is None else int(max_input_tokens)
         )
@@ -383,16 +511,71 @@ class VLLMEngine:
                 inputs.append(
                     self.tok.decode(token_ids, skip_special_tokens=False)
                 )
+        return inputs
+
+    def generate_n(
+        self,
+        batch: list[list[dict[str, str]]],
+        *,
+        n: int = 1,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_input_tokens: int | None = None,
+        lora_path: str | None = None,
+        use_base: bool = False,
+    ) -> list[list[str]]:
+        """Generate n completions per prompt in one prefill (shared KV cache)."""
+        from vllm import SamplingParams
+
+        n = max(1, int(n))
+        inputs = self._prepare_inputs(
+            batch, max_new_tokens=max_new_tokens, max_input_tokens=max_input_tokens
+        )
         temp = float(temperature)
-        # vLLM rejects top_p < 1.0 when temperature == 0.0 (greedy decoding).
         effective_top_p = float(top_p) if temp > 0 else 1.0
+        effective_n = n if temp > 0 else 1
         params = SamplingParams(
+            n=effective_n,
             max_tokens=int(max_new_tokens),
             temperature=temp,
             top_p=effective_top_p,
         )
-        results = self.llm.generate(inputs, params)
-        return [result.outputs[0].text.strip() for result in results]
+        lora_req = None if use_base else self._lora_request(lora_path)
+        if lora_req is not None:
+            results = self.llm.generate(inputs, params, lora_request=lora_req)
+        else:
+            results = self.llm.generate(inputs, params)
+        grouped: list[list[str]] = []
+        for result in results:
+            texts = [out.text.strip() for out in result.outputs]
+            if effective_n == 1 and n > 1:
+                texts = texts * n
+            grouped.append(texts)
+        return grouped
+
+    def generate_messages(
+        self,
+        batch: list[list[dict[str, str]]],
+        *,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_input_tokens: int | None = None,
+        lora_path: str | None = None,
+        use_base: bool = False,
+    ) -> list[str]:
+        grouped = self.generate_n(
+            batch,
+            n=1,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            max_input_tokens=max_input_tokens,
+            lora_path=lora_path,
+            use_base=use_base,
+        )
+        return [outs[0] for outs in grouped]
 
     def close(self) -> None:
         llm = self.llm
@@ -416,6 +599,39 @@ class VLLMEngine:
                 torch.cuda.empty_cache()
         except Exception:
             pass
+
+
+class LoRAEngineView:
+    """Zero-reload adapter view over a persistent VLLMEngine (hot-swaps LoRARequest)."""
+
+    def __init__(self, engine: VLLMEngine, lora_path: str | None = None):
+        self._engine = engine
+        self.lora_path = lora_path
+        self.use_base = lora_path is None
+        self.model_name = lora_path or engine.model_name
+
+    def generate_messages(self, batch: list[list[dict[str, str]]], **kwargs: Any) -> list[str]:
+        return self._engine.generate_messages(
+            batch,
+            lora_path=self.lora_path,
+            use_base=self.use_base,
+            **kwargs,
+        )
+
+    def generate_n(
+        self, batch: list[list[dict[str, str]]], *, n: int = 1, **kwargs: Any
+    ) -> list[list[str]]:
+        return self._engine.generate_n(
+            batch,
+            n=n,
+            lora_path=self.lora_path,
+            use_base=self.use_base,
+            **kwargs,
+        )
+
+    def close(self) -> None:
+        # Underlying persistent engine is closed explicitly by the loop owner.
+        return None
 
 
 def is_mlx_checkpoint(model_name: str) -> bool:
@@ -572,6 +788,27 @@ class MLXEngine:
             outputs.append(text.strip())
         return outputs
 
+    def generate_n(
+        self,
+        batch: list[list[dict[str, str]]],
+        *,
+        n: int = 1,
+        max_new_tokens: int,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_input_tokens: int | None = None,
+    ) -> list[list[str]]:
+        n = max(1, int(n))
+        expanded = [msgs for msgs in batch for _ in range(n)]
+        flat = self.generate_messages(
+            expanded,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            max_input_tokens=max_input_tokens,
+        )
+        return [flat[i * n : (i + 1) * n] for i in range(len(batch))]
+
     def close(self) -> None:
         self.model = None
         self.processor = None
@@ -591,7 +828,9 @@ def make_engine(
             return MLXEngine(name, cfg)
         except Exception as exc:
             log.warning("MLX checkpoint load failed (%s); trying transformers", exc)
-    if cfg.generate.backend == "vllm" and not _is_adapter_dir(name):
+    if cfg.generate.backend == "vllm" and (
+        not _is_adapter_dir(name) or cfg.generate.lora_hot_swap
+    ):
         try:
             return VLLMEngine(name, cfg)
         except Exception as exc:

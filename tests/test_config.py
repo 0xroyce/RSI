@@ -14,6 +14,7 @@ def test_load_all_presets():
     for name in (
         "rsi.yaml",
         "rsi-4090.yaml",
+        "rsi-10x.yaml",
         "unguarded-qwen.yaml",
         "qwen3.8-27b.yaml",
         "qwen4.yaml",

@@ -315,6 +315,8 @@ def _resolve_iteration_model(
     for rel in (
         Path("train") / "preference" / "merged",
         Path("train") / "preference" / "adapter",
+        Path("train") / "rlvr" / "merged",
+        Path("train") / "rlvr" / "adapter",
         Path("train") / "sft" / "merged",
         Path("train") / "sft" / "adapter",
         Path("train") / "merged",

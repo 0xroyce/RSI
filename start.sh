@@ -171,20 +171,22 @@ echo "Tip: press Enter to keep [default], or type '-' to clear a value."
 echo
 
 # 1. Choose YAML preset
-echo "Choose a YAML preset (edit the YAML for LoRA/judge/DPO knobs):"
+echo "Choose a YAML preset (edit the YAML for LoRA/judge/DPO/GRPO knobs):"
 echo "  1) configs/rsi.yaml             (Qwen3.5-4B, BF16 LoRA — default, 24 GB Mac/CUDA)"
 echo "  2) configs/rsi-4090.yaml        (Qwen3.5-4B — RTX 4090 / 24 GB CUDA tuned)"
-echo "  3) configs/unguarded-qwen.yaml  (Qwen3.5-4B — guardrail-removal, r=64 + rsLoRA + on-policy DPO)"
-echo "  4) configs/qwen3.8-27b.yaml     (Qwen3.8-27B 4-bit — tight on 24 GB)"
-echo "  5) configs/qwen4.yaml           (Qwen4-35B-A3B MoE — 40 GB+ for training)"
+echo "  3) configs/rsi-10x.yaml         (Qwen3.5-4B — GRPO/DAPO RLVR + repair + AZR self-play + vLLM hot-swap)"
+echo "  4) configs/unguarded-qwen.yaml  (Qwen3.5-4B — guardrail-removal, r=64 + rsLoRA + on-policy DPO)"
+echo "  5) configs/qwen3.8-27b.yaml     (Qwen3.8-27B 4-bit — tight on 24 GB)"
+echo "  6) configs/qwen4.yaml           (Qwen4-35B-A3B MoE — 40 GB+ for training)"
 printf 'Preset [1]: '
 IFS= read -r preset_choice || true
 case "${preset_choice:-1}" in
   1) CONFIG_PATH="configs/rsi.yaml" ;;
   2) CONFIG_PATH="configs/rsi-4090.yaml" ;;
-  3) CONFIG_PATH="configs/unguarded-qwen.yaml" ;;
-  4) CONFIG_PATH="configs/qwen3.8-27b.yaml" ;;
-  5) CONFIG_PATH="configs/qwen4.yaml" ;;
+  3) CONFIG_PATH="configs/rsi-10x.yaml" ;;
+  4) CONFIG_PATH="configs/unguarded-qwen.yaml" ;;
+  5) CONFIG_PATH="configs/qwen3.8-27b.yaml" ;;
+  6) CONFIG_PATH="configs/qwen4.yaml" ;;
   *)
     if [ -f "$preset_choice" ]; then
       CONFIG_PATH="$preset_choice"

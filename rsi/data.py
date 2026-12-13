@@ -549,7 +549,11 @@ def dedupe_preference_pairs(pairs: list[dict[str, Any]]) -> list[dict[str, Any]]
     # Process highest-iteration / largest-gap pairs first so newer/stronger signal wins.
     ordered = sorted(
         pairs,
-        key=lambda p: (int(p.get("iteration") or 0), float(p.get("score_gap") or 0.0)),
+        key=lambda p: (
+            int(p.get("iteration") or 0),
+            float(p.get("score_gap") or p.get("gap") or 0.0),
+            1 if p.get("source") == "repair-surgical" else 0,
+        ),
         reverse=True,
     )
     seen_unordered: set[tuple[str, str, str]] = set()

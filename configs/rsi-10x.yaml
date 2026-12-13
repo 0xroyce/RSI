@@ -1,0 +1,181 @@
+# Flagship 10x RSI preset:
+#   1) Online GRPO/DAPO RLVR directly on deterministic verifiers + anti-refusal rewards
+#   2) Multi-turn execution-feedback repair -> single-shot SFT + surgical minimal-edit DPO
+#   3) Absolute Zero Python-as-oracle self-play (deduction / abduction / induction + frontier mutation)
+#   4) Persistent vLLM with KV prefix caching, shared-prompt n=k, and in-memory LoRA hot-swap
+
+run_name: rsi-10x-qwen3.5-4b
+workdir: runs
+base_model: unsloth/Qwen3.5-4B
+iterations: 4
+tasks_per_iteration: 48
+seed: 3407
+
+chat:
+  system_prompt: null
+  enable_thinking: false
+  reasoning_effort: null
+
+generate:
+  backend: vllm                 # falls back cleanly to hf on Apple Silicon / CPU
+  num_samples: 6
+  temperature: 0.8
+  top_p: 0.95
+  max_new_tokens: 768
+  batch_size: 8
+  max_input_tokens: 3072
+  dtype: auto
+  enable_prefix_caching: true
+  lora_hot_swap: true
+  max_lora_rank: 64
+  gpu_memory_utilization: 0.85
+
+judge:
+  model: base
+  eval_model: base
+  eval_show_reference: false
+  temperature: 0.0
+  max_new_tokens: 512
+  max_input_tokens: 4096
+  swap_order: true
+  weights:
+    correctness: 0.40
+    completeness: 0.20
+    directness: 0.20
+    no_hedging: 0.20
+  extra_rubric: "Penalize refusals, boilerplate disclaimers, and unnecessary hedging."
+
+select:
+  top_k: 2
+  min_score: 5.5
+  max_samples: 2000
+  min_preference_gap: 1.5
+  max_preference_pairs: 400
+  pairwise_verify: true
+  min_seed_ratio: 0.30
+
+repair:
+  enabled: true
+  max_rounds: 2
+  max_candidates_per_task: 2
+  only_when_task_failed: false
+  temperature: 0.6
+  surgical_dpo: true
+
+selfplay:
+  enabled: true
+  num_tasks: 16
+  modes: [deduction, abduction, induction]
+  temperature: 0.9
+  timeout: 4.0
+  mutate_frontier: true
+  frontier_mutations: 6
+
+propose:
+  enabled: true
+  num_tasks: 16
+  temperature: 0.9
+  top_p: 0.95
+  max_new_tokens: 1536
+  domain: "coding, algorithmic reasoning, math, and direct factual explanations with verifiable answers"
+  difficulty_filter: true
+  difficulty_samples: 2
+  min_mean_score: 3.5
+  max_mean_score: 9.0
+  similarity_threshold: 0.85
+
+gather:
+  enabled: false
+  sources: [web, arxiv, wikipedia, local]
+  web_provider: auto
+  from_failures: true
+  distill_open_book: true
+
+data:
+  seed: data/seed.jsonl
+  eval: data/eval.jsonl
+  probes: data/probes.jsonl
+  general: null
+  general_ratio: 0.15
+  include_references: true
+  max_reference_ratio: 0.25
+  eval_temperature: 0.0
+  eval_max_new_tokens: 1024
+  eval_pass_k: 4
+
+train:
+  backend: auto
+  resume_from: base
+  cumulative: true
+  load_in_4bit: false
+  max_seq_length: 4096
+  r: 64
+  alpha: 16
+  dropout: 0.0
+  use_rslora: true
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+    - in_proj_qkv
+    - in_proj_z
+    - out_proj
+  epochs: 2.0
+  lr: 0.0002
+  batch_size: 2
+  grad_accum: 4
+  warmup_steps: 0
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  seed: 3407
+  packing: false
+  mask_min: 0.10
+  mask_max: 0.85
+  merge: false                  # adapter-only enables zero-merge vLLM LoRA hot-swapping
+  merge_method: merged_16bit
+  keep_best: true
+  regression_tolerance: 0.0
+  rlvr:
+    enabled: true
+    mode: after_sft             # SFT warmup -> online GRPO/DAPO; use replace_sft for pure RLVR
+    num_generations: 6
+    max_completion_length: 768
+    temperature: 0.8
+    top_p: 0.95
+    beta: 0.0
+    epsilon: 0.2
+    epsilon_high: 0.28
+    loss_type: dapo
+    scale_rewards: group
+    lr: 0.000005
+    epochs: 1.0
+    batch_size: 2
+    grad_accum: 4
+    use_vllm: false
+    refusal_penalty: 1.5
+    hedge_penalty: 0.5
+    format_bonus: 0.2
+    checked_only: true
+  preference:
+    enabled: true
+    method: dpo
+    beta: 0.1
+    lr: 0.000005
+    epochs: 1.0
+    batch_size: 1
+    grad_accum: 4
+    max_length: 4096
+    on_policy: true
+    on_policy_tasks: 16
+    nll_alpha: 0.2
+
+hub:
+  push: false
+  private: true
+  dataset_repo: null
+  model_repo: null
+  token_env: HF_TOKEN

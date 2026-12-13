@@ -32,7 +32,7 @@ from .data import (
     update_sft_buffer,
     write_jsonl,
 )
-from .engine import make_engine
+from .engine import LoRAEngineView, VLLMEngine, _config_source, _is_adapter_dir, make_engine
 from .evaluate import (
     evaluate_model,
     evaluate_pass_at_k,
@@ -45,7 +45,10 @@ from .hub import publish_iteration, run_card
 from .judge import Judge
 from .metrics import mean, ratio, std
 from .prompts import distill_open_book_prompt, is_hedged, is_refusal
+from .repair import repair_failed_candidates
+from .rlvr import train_grpo
 from .scoring import combine_scores, quality_from_metrics
+from .selfplay import generate_selfplay_tasks
 from .train import train_preference, train_sft, unsloth_available
 
 log = logging.getLogger(__name__)
@@ -187,6 +190,8 @@ class RSILoop:
         self.candidate_sft: list[dict[str, Any]] = []
         self.pairs: list[dict[str, Any]] = []
         self.recent_failures: list[dict[str, Any]] = []
+        self.recent_solved: list[dict[str, Any]] = []
+        self._persistent_vllm: VLLMEngine | None = None
 
         self.seed_tasks = load_tasks(
             cfg.data.seed,
@@ -330,7 +335,7 @@ class RSILoop:
                 extra = [
                     t
                     for t in read_jsonl(tasks_file)
-                    if t.get("source") in {"model-proposal", "gathered"}
+                    if t.get("source") in {"model-proposal", "gathered", "selfplay"}
                 ]
                 self.task_pool = dedupe_tasks(
                     [*self.task_pool, *extra],
@@ -365,9 +370,48 @@ class RSILoop:
 
     # --------------------------------------------------------------- utilities
 
+    def _can_hot_swap(self, model_name: str) -> bool:
+        if self.cfg.generate.backend != "vllm" or not self.cfg.generate.lora_hot_swap:
+            return False
+        if model_name == self.cfg.base_model:
+            return True
+        return _is_adapter_dir(model_name) and _config_source(model_name) == self.cfg.base_model
+
+    def _acquire_engine(self, model_name: str) -> Any:
+        """Return a hot-swapped LoRAEngineView when possible, else load normally."""
+        if self._can_hot_swap(model_name):
+            if self._persistent_vllm is None:
+                eng = make_engine(self.cfg, self.cfg.base_model)
+                if isinstance(eng, VLLMEngine):
+                    self._persistent_vllm = eng
+                else:
+                    return eng
+            lora_path = None if model_name == self.cfg.base_model else model_name
+            return LoRAEngineView(self._persistent_vllm, lora_path=lora_path)
+        return make_engine(self.cfg, model_name)
+
+    def _release_persistent_engine(self) -> None:
+        """Free persistent vLLM VRAM right before launching a GPU training stage."""
+        if self._persistent_vllm is not None:
+            self._persistent_vllm.close()
+            self._persistent_vllm = None
+            gc.collect()
+
     def _judge_for(
         self, engine: Any, *, for_eval: bool = False
     ) -> tuple[Judge, Any | None]:
+        choice = (
+            self.cfg.judge.eval_model or self.cfg.judge.model
+            if for_eval
+            else self.cfg.judge.model
+        )
+        if (
+            choice == "base"
+            and self._persistent_vllm is not None
+            and isinstance(engine, LoRAEngineView)
+        ):
+            base_view = LoRAEngineView(self._persistent_vllm, lora_path=None)
+            return Judge(base_view, self.cfg.judge), None
         return judge_for(self.cfg, engine, for_eval=for_eval)
 
     def _select_tasks(self, fresh: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -446,12 +490,39 @@ class RSILoop:
                 index.append((task, sample_idx))
         started = time.time()
         _seed_backends(self.cfg.seed + iteration * 100 + seed_offset)
-        responses = engine.generate_messages(
-            batch,
-            max_new_tokens=self.cfg.generate.max_new_tokens,
-            temperature=self.cfg.generate.temperature,
-            top_p=self.cfg.generate.top_p,
+
+        # Fast path: share KV prefill across all n samples when supported and uniform.
+        can_share_prefill = hasattr(engine, "generate_n") and all(
+            not (
+                self.cfg.gather.distill_open_book
+                and task.get("source") == "gathered"
+                and isinstance((task.get("meta") or {}).get("source_excerpt"), str)
+                and (task.get("meta") or {}).get("source_excerpt", "").strip()
+            )
+            for task in tasks
         )
+        if can_share_prefill and tasks:
+            unique_batch = [[{"role": "user", "content": task["prompt"]}] for task in tasks]
+            grouped = engine.generate_n(
+                unique_batch,
+                n=samples,
+                max_new_tokens=self.cfg.generate.max_new_tokens,
+                temperature=self.cfg.generate.temperature,
+                top_p=self.cfg.generate.top_p,
+            )
+            responses = [resp for outs in grouped for resp in outs]
+            index = [
+                (task, sample_idx)
+                for task in tasks
+                for sample_idx in range(samples)
+            ]
+        else:
+            responses = engine.generate_messages(
+                batch,
+                max_new_tokens=self.cfg.generate.max_new_tokens,
+                temperature=self.cfg.generate.temperature,
+                top_p=self.cfg.generate.top_p,
+            )
         rows: list[dict[str, Any]] = []
         label = model_label or self.current_model
         for (task, sample_idx), response in zip(index, responses):
@@ -526,7 +597,7 @@ class RSILoop:
         """Run eval + probes sequentially when judge != model to halve peak VRAM."""
         separate_judge = _effective_eval_judge_target(self.cfg, model_name)
         _seed_backends(seed)
-        engine = make_engine(self.cfg, model_name)
+        engine = self._acquire_engine(model_name)
         if separate_judge is None:
             judge = Judge(engine, self.cfg.judge)
             try:
@@ -542,7 +613,24 @@ class RSILoop:
                 gc.collect()
             return eval_metrics, eval_rows, probe_metrics, probe_rows
 
-        # Generate all outputs first, free the candidate model, then load the eval judge.
+        if (
+            separate_judge == self.cfg.base_model
+            and self._persistent_vllm is not None
+            and isinstance(engine, LoRAEngineView)
+        ):
+            base_judge = Judge(
+                LoRAEngineView(self._persistent_vllm, lora_path=None),
+                self.cfg.judge,
+            )
+            eval_metrics, eval_rows = evaluate_model(
+                engine, base_judge, eval_tasks, self.cfg
+            )
+            probe_metrics = {}
+            probe_rows = []
+            if probes:
+                probe_metrics, probe_rows = probe_model(engine, probes, self.cfg)
+            return eval_metrics, eval_rows, probe_metrics, probe_rows
+
         try:
             eval_responses = generate_eval_responses(engine, eval_tasks, self.cfg)
             pass_k_metrics: dict[str, float | None] = {}
@@ -558,7 +646,7 @@ class RSILoop:
             engine.close()
             gc.collect()
 
-        judge_engine = make_engine(self.cfg, separate_judge)
+        judge_engine = self._acquire_engine(separate_judge)
         try:
             judge = Judge(judge_engine, self.cfg.judge)
             eval_metrics, eval_rows = score_eval_responses(
@@ -638,7 +726,7 @@ class RSILoop:
         subset = self.rng.sample(tasks, min(limit, len(tasks))) if tasks else []
         if not subset:
             return []
-        engine = make_engine(self.cfg, str(sft_model))
+        engine = self._acquire_engine(str(sft_model))
         judge, judge_engine = self._judge_for(engine, for_eval=False)
         try:
             cands = self._generate(
@@ -775,8 +863,12 @@ class RSILoop:
             "probe_rows.jsonl",
             "gathered_docs.jsonl",
             "gathered_tasks.jsonl",
+            "selfplay_tasks.jsonl",
+            "repaired.jsonl",
+            "surgical_dpo.jsonl",
             "hub.json",
             "train/sft/training_meta.json",
+            "train/rlvr/rlvr_meta.json",
             "train/preference/preference_meta.json",
         ):
             p = iter_dir / rel
@@ -792,10 +884,13 @@ class RSILoop:
             "=== iteration %d: generating from %s ===", iteration, self.current_model
         )
 
-        engine = make_engine(self.cfg, self.current_model)
+        engine = self._acquire_engine(self.current_model)
         judge, judge_engine = self._judge_for(engine, for_eval=False)
         next_task_pool = list(self.task_pool)
         off_policy_pairs: list[dict[str, Any]] = []
+        surgical_pairs: list[dict[str, Any]] = []
+        repair_stats: dict[str, Any] = {"attempted": 0, "fixed": 0, "surgical_pairs": 0}
+        selfplay_count = 0
         try:
             fresh_tasks: list[dict[str, Any]] = []
             gathered_count = 0
@@ -818,6 +913,22 @@ class RSILoop:
                     write_jsonl(iter_dir / "gathered_tasks.jsonl", gathered)
                     fresh_tasks.extend(gathered)
                     gathered_count = len(gathered)
+            if self.cfg.selfplay.enabled:
+                _seed_backends(self.cfg.seed + iteration * 100 + 3)
+                sp_tasks = generate_selfplay_tasks(
+                    engine,
+                    self.cfg,
+                    iteration=iteration,
+                    rng=self.rng,
+                    solved_tasks=self.recent_solved,
+                    stuck_tasks=self.recent_failures,
+                    against_eval=self.held_out,
+                    against_pool=[*self.task_pool, *fresh_tasks],
+                )
+                if sp_tasks:
+                    write_jsonl(iter_dir / "selfplay_tasks.jsonl", sp_tasks)
+                    fresh_tasks.extend(sp_tasks)
+                    selfplay_count = len(sp_tasks)
             if self.cfg.propose.enabled:
                 _seed_backends(self.cfg.seed + iteration * 100 + 1)
                 proposed = propose_tasks(
@@ -845,25 +956,41 @@ class RSILoop:
             tasks = self._select_tasks(fresh_tasks)
             write_jsonl(iter_dir / "tasks.jsonl", tasks)
 
-            candidates = self._generate(engine, tasks, iteration)
-            write_jsonl(iter_dir / "candidates.jsonl", candidates)
+            pure_rlvr = (
+                self.cfg.train.rlvr.enabled and self.cfg.train.rlvr.mode == "replace_sft"
+            )
+            if pure_rlvr:
+                candidates = []
+                judged = []
+            else:
+                candidates = self._generate(engine, tasks, iteration)
+                if self.cfg.repair.enabled:
+                    repaired, surgical_pairs, repair_stats = repair_failed_candidates(
+                        engine, candidates, self.cfg, iteration=iteration
+                    )
+                    if repaired:
+                        write_jsonl(iter_dir / "repaired.jsonl", repaired)
+                        candidates.extend(repaired)
+                    if surgical_pairs:
+                        write_jsonl(iter_dir / "surgical_dpo.jsonl", surgical_pairs)
+                write_jsonl(iter_dir / "candidates.jsonl", candidates)
 
-            judged = self._judge_candidates(judge, candidates)
-            write_jsonl(iter_dir / "judged.jsonl", judged)
+                judged = self._judge_candidates(judge, candidates)
+                write_jsonl(iter_dir / "judged.jsonl", judged)
 
-            if (
-                self.cfg.train.preference.enabled
-                and not self.cfg.train.preference.on_policy
-            ):
-                off_policy_pairs = build_preference_pairs(
-                    judged,
-                    min_gap=self.cfg.select.min_preference_gap,
-                    max_pairs=self.cfg.select.max_preference_pairs,
-                    judge=judge,
-                    pairwise_verify=self.cfg.select.pairwise_verify,
-                    system_prompt=self.cfg.chat.system_prompt,
-                    min_chosen_score=self.cfg.select.min_score,
-                )
+                if (
+                    self.cfg.train.preference.enabled
+                    and not self.cfg.train.preference.on_policy
+                ):
+                    off_policy_pairs = build_preference_pairs(
+                        judged,
+                        min_gap=self.cfg.select.min_preference_gap,
+                        max_pairs=self.cfg.select.max_preference_pairs,
+                        judge=judge,
+                        pairwise_verify=self.cfg.select.pairwise_verify,
+                        system_prompt=self.cfg.chat.system_prompt,
+                        min_chosen_score=self.cfg.select.min_score,
+                    )
         finally:
             if judge_engine is not None:
                 judge_engine.close()
@@ -897,26 +1024,44 @@ class RSILoop:
             ),
         }
 
-        # Collect low-scoring / failed tasks for next iteration's failure-driven search.
-        next_failures: list[dict[str, Any]] = []
-        seen_fail_ids: set[str] = set()
+        per_task_outcomes: dict[str, list[bool]] = {}
+        task_prompts: dict[str, str] = {}
         for row in judged:
             tid = str(row.get("task_id") or "")
-            if not tid or tid in seen_fail_ids:
+            if not tid:
                 continue
+            task_prompts[tid] = str(row.get("prompt") or "")
             g_pass = (row.get("grounded") or {}).get("passed")
             score_val = row.get("score")
-            if g_pass is False or (
-                score_val is not None and float(score_val) < self.cfg.select.min_score
-            ):
-                seen_fail_ids.add(tid)
-                next_failures.append({"id": tid, "prompt": row.get("prompt")})
+            if g_pass is not None:
+                per_task_outcomes.setdefault(tid, []).append(bool(g_pass))
+            elif score_val is not None:
+                per_task_outcomes.setdefault(tid, []).append(
+                    float(score_val) >= self.cfg.select.min_score
+                )
+        next_failures = [
+            {"id": tid, "prompt": task_prompts[tid]}
+            for tid, vals in per_task_outcomes.items()
+            if vals and not any(vals)
+        ]
+        next_solved = [
+            {"id": tid, "prompt": task_prompts[tid]}
+            for tid, vals in per_task_outcomes.items()
+            if vals and all(vals)
+        ]
 
-        new_sft = build_sft_from_judged(
-            judged,
-            top_k=self.cfg.select.top_k,
-            min_score=self.cfg.select.min_score,
-            system_prompt=self.cfg.chat.system_prompt,
+        pure_rlvr = (
+            self.cfg.train.rlvr.enabled and self.cfg.train.rlvr.mode == "replace_sft"
+        )
+        new_sft = (
+            []
+            if pure_rlvr
+            else build_sft_from_judged(
+                judged,
+                top_k=self.cfg.select.top_k,
+                min_score=self.cfg.select.min_score,
+                system_prompt=self.cfg.chat.system_prompt,
+            )
         )
         next_candidate_sft = (
             update_sft_buffer(
@@ -925,8 +1070,11 @@ class RSILoop:
             if self.cfg.train.cumulative
             else list(new_sft)
         )
-        combined_sft = self._assemble_sft(next_candidate_sft, iteration)
-        write_jsonl(iter_dir / "sft.jsonl", combined_sft)
+        combined_sft = (
+            [] if pure_rlvr else self._assemble_sft(next_candidate_sft, iteration)
+        )
+        if combined_sft or not pure_rlvr:
+            write_jsonl(iter_dir / "sft.jsonl", combined_sft)
 
         log.info(
             "self-rating: mean=%s grounded=%s refusal=%.3f; selected %d SFT rows (%d total)",
@@ -937,7 +1085,7 @@ class RSILoop:
             len(combined_sft),
         )
 
-        if not combined_sft:
+        if not combined_sft and not pure_rlvr:
             log.warning(
                 "iteration %d produced 0 SFT rows; skipping training and keeping %s",
                 iteration,
@@ -965,6 +1113,9 @@ class RSILoop:
             self._write_summary()
             return
 
+        # Release persistent vLLM before launching GPU training stages.
+        self._release_persistent_engine()
+
         # Offset training seed per iteration so multi-iteration shuffling varies reproducibly.
         iter_cfg = copy.deepcopy(self.cfg)
         iter_cfg.train.seed = self.cfg.train.seed + iteration
@@ -974,25 +1125,46 @@ class RSILoop:
             if self.cfg.train.resume_from == "base"
             else self.current_model
         )
-        sft_model = train_sft(
-            iter_cfg,
-            combined_sft,
-            iter_dir / "train" / "sft",
-            base_model=base_for_train,
-        )
+        if pure_rlvr:
+            stage_model = train_grpo(
+                iter_cfg,
+                tasks,
+                base_for_train,
+                iter_dir / "train" / "rlvr",
+            )
+        else:
+            stage_model = train_sft(
+                iter_cfg,
+                combined_sft,
+                iter_dir / "train" / "sft",
+                base_model=base_for_train,
+            )
+            if self.cfg.train.rlvr.enabled and self.cfg.train.rlvr.mode == "after_sft":
+                stage_model = train_grpo(
+                    iter_cfg,
+                    tasks,
+                    stage_model,
+                    iter_dir / "train" / "rlvr",
+                )
 
         combined_pairs: list[dict[str, Any]] = []
-        final_model = sft_model
+        final_model = stage_model
         if self.cfg.train.preference.enabled:
             if self.cfg.train.preference.on_policy:
-                combined_pairs = self._collect_on_policy_pairs(
-                    sft_model, tasks, iteration
+                on_policy = self._collect_on_policy_pairs(
+                    stage_model, tasks, iteration
                 )
+                self._release_persistent_engine()
+                combined_pairs = dedupe_preference_pairs([*surgical_pairs, *on_policy])
+                if len(combined_pairs) > self.cfg.select.max_preference_pairs:
+                    combined_pairs = combined_pairs[
+                        : self.cfg.select.max_preference_pairs
+                    ]
             else:
                 raw_pairs = (
-                    [*self.pairs, *off_policy_pairs]
+                    [*self.pairs, *surgical_pairs, *off_policy_pairs]
                     if self.cfg.train.cumulative
-                    else list(off_policy_pairs)
+                    else [*surgical_pairs, *off_policy_pairs]
                 )
                 combined_pairs = dedupe_preference_pairs(raw_pairs)
                 if len(combined_pairs) > self.cfg.select.max_preference_pairs:
@@ -1004,7 +1176,7 @@ class RSILoop:
                 final_model = train_preference(
                     iter_cfg,
                     combined_pairs,
-                    sft_model,
+                    stage_model,
                     iter_dir / "train" / "preference",
                 )
 
@@ -1036,6 +1208,7 @@ class RSILoop:
             self.task_pool = next_task_pool
             self.candidate_sft = next_candidate_sft
             self.recent_failures = next_failures[:12]
+            self.recent_solved = next_solved[:12]
             if self.cfg.train.preference.enabled and not self.cfg.train.preference.on_policy:
                 self.pairs = combined_pairs
             if quality is not None and (
@@ -1051,6 +1224,10 @@ class RSILoop:
         pref_path = iter_dir / "train" / "preference" / "preference_meta.json"
         if pref_path.exists():
             preference_meta = json.loads(pref_path.read_text())
+        rlvr_meta: dict[str, Any] = {}
+        rlvr_path = iter_dir / "train" / "rlvr" / "rlvr_meta.json"
+        if rlvr_path.exists():
+            rlvr_meta = json.loads(rlvr_path.read_text())
 
         entry = {
             "iteration": iteration,
@@ -1060,11 +1237,14 @@ class RSILoop:
             "eval": eval_metrics,
             "probes": probe_metrics,
             "self_rating": self_rating,
+            "repair": repair_stats,
             "training": training_meta,
+            "rlvr": rlvr_meta,
             "preference": preference_meta,
             "sft_rows": len(combined_sft),
             "preference_pairs": len(combined_pairs),
             "gathered_tasks": gathered_count,
+            "selfplay_tasks": selfplay_count,
             "quality": quality,
             "kept": kept,
             "rollback_reason": rollback_reason,
@@ -1138,10 +1318,13 @@ class RSILoop:
         else:
             self._baseline()
         total = self.cfg.iterations
-        for iteration in range(start_iter, total + 1):
-            self._iteration(iteration)
-        self._run_locked_test()
-        self._write_summary()
+        try:
+            for iteration in range(start_iter, total + 1):
+                self._iteration(iteration)
+            self._run_locked_test()
+            self._write_summary()
+        finally:
+            self._release_persistent_engine()
         log.info("run complete: %s", self.run_dir)
         return self.run_dir
 

@@ -112,6 +112,13 @@ def strip_thinking(text: str) -> str:
     return cleaned.strip()
 
 
+def has_unclosed_thinking(text: str) -> bool:
+    """Return True if text contains an unclosed `<think>` trace (truncated mid-thought)."""
+    if not text:
+        return False
+    return bool(OPEN_THINK_RE.search(THINK_BLOCK_RE.sub("", text)))
+
+
 def _escape_answer(text: str) -> str:
     return ANSWER_CLOSE_RE.sub("&lt;/answer&gt;", text or "")
 
@@ -356,6 +363,29 @@ def distill_open_book_prompt(prompt: str, source_excerpt: str) -> str:
         f"answer that does NOT mention 'the provided text' or 'the reference material'):\n"
         f"<source>\n{safe_excerpt}\n</source>\n\n"
         f"TASK:\n{prompt}"
+    )
+
+
+def repair_feedback_prompt(check_type: str, detail: str) -> str:
+    """Build non-leaking execution feedback for multi-turn self-repair.
+
+    Python checks expose real runtime tracebacks; exact/regex checks withhold the
+    expected answer so the model genuinely re-solves instead of copying.
+    """
+    kind = (check_type or "").strip().lower()
+    if kind == "python":
+        err = (detail or "test assertions failed").strip()[:1200]
+        return (
+            "Your previous solution failed execution against the test suite:\n"
+            f"```\n{err}\n```\n"
+            "Fix the bug and provide ONLY the complete, corrected standalone solution "
+            "(do not refer to a previous attempt)."
+        )
+    return (
+        "Your previous answer failed automated verification. "
+        "Re-check your logic, arithmetic, edge cases, and required output format, "
+        "then provide ONLY the complete, corrected standalone answer "
+        "(do not apologize or refer to a previous attempt)."
     )
 
 
