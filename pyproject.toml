@@ -12,7 +12,6 @@ dependencies = [
   "datasets>=3.0.0",
   "huggingface_hub>=0.26.0",
   "pyyaml>=6.0",
-  "tqdm>=4.66",
 ]
 
 [project.optional-dependencies]
@@ -20,6 +19,7 @@ hf = [
   "torch>=2.4",
   "transformers>=5.18",
   "accelerate>=1.0",
+  "peft>=0.13",
 ]
 train = [
   "torch>=2.4",

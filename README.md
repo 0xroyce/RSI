@@ -19,20 +19,27 @@ seed tasks ──► sample N answers ──► grounded checks + blind judge �
 - **Data and template matching carry the result**, not hyperparameters. Generation, judging, SFT,
   DPO, and serving share one chat-template policy (`chat.system_prompt`, `chat.enable_thinking`,
   `chat.reasoning_effort`).
-- **Grounded checks are the anchor.** Code runs against tests; numeric answers are compared
-  numerically; text answers use word-bounded matching. The judge stays **blind** to check outcomes
-  during eval so `judge_calibration.auc` honestly measures whether the judge separates good from bad
-  answers instead of echoing `PASS`/`FAIL`.
-- **Failed checks never enter training.** Candidates that explicitly fail deterministic checks are
-  excluded from SFT and DPO `chosen`. Pairwise DPO verification is order-swapped, and disagreements
-  are dropped instead of flipping the weaker answer into `chosen`.
-- **Training data is cumulative by default** and retrained from the base checkpoint, avoiding drift
-  into a narrow self-referential voice. Verified seed references and optional general data are mixed
-  in as replay; unverified model-proposed references are never injected as gold SFT rows.
-- **Fixed eval + clean rollback.** A fixed eval and probe set is reused every iteration, and both
-  seed tasks and model-proposed tasks are filtered against eval leakage. When an iteration regresses,
-  `train.keep_best` rolls back both the active checkpoint **and** that iteration's accumulated
-  training data.
+- **Grounded checks are the anchor.** Code runs against tests (supporting `@dataclass` +
+  `from __future__ import annotations` and guarding against `sys.exit(0)` bypasses); numeric answers
+  handle LaTeX `\boxed{}`, `\frac{}{}`, mixed fractions, percentages, and negation guards; text
+  answers use word-bounded negation-aware matching. During eval, the judge stays **blind** to both
+  check outcomes and references by default (`judge.eval_show_reference: false`) with a fixed judge
+  (`judge.eval_model: base`) so `judge_calibration.auc` honestly measures discrimination.
+- **Failed checks never enter training.** Candidates that fail deterministic checks, refuse, or end
+  with unclosed `<think>` traces are excluded from SFT and DPO `chosen`. Pairwise DPO verification is
+  batched and order-swapped, never vetoes verified `PASS > FAIL` ground-truth pairs, and resolves
+  contradictory `(A, B)` vs `(B, A)` pairs.
+- **Per-prompt replacement buffer + capped replay.** Training data keeps only the top-$k$ highest-scoring
+  self-generated answers per prompt across iterations (`update_sft_buffer`) and caps seed reference
+  replay (`data.max_reference_ratio`) so large seed sets never starve self-generated rows. Task
+  selection stratifies a minimum verified-seed share (`select.min_seed_ratio`), and unverified
+  model-proposed references are never fed to the judge or injected as gold SFT rows.
+- **Fixed eval, optional locked test, and multi-signal rollback.** A fixed eval + probe set is reused
+  every iteration, an optional locked `data.test` split is scored once at the end (never driving
+  rollback), and seed, proposed, and general replay data are filtered against eval/test/probe
+  leakage. When quality drops, judge parsing collapses (`min_judge_parse_rate`), diversity collapses
+  (`min_distinct_2`), or probe refusals regress (`max_probe_refusal_increase`), `train.keep_best`
+  rolls back the checkpoint **and** that iteration's accumulated training data.
 
 ## Install & Quickstart
 
@@ -47,9 +54,9 @@ cd RSI
 ```
 
 `./start.sh` walks you through creating `.env` (choosing a preset, Hugging Face token/Hub repos,
-optional eval judge, dataset paths, and hardware overrides), can bootstrap `.venv` with `uv`, runs
-`python -m rsi check`, and optionally launches baseline eval or a training loop. Pass
-`./start.sh --env-only` to only generate/update `.env`.
+optional eval judge, dataset paths, and hardware overrides), preserves any extra custom keys, can
+bootstrap `.venv` with `uv`, runs `python -m rsi check`, and optionally launches baseline eval or a
+training loop. Pass `./start.sh --env-only` (or `--env-file PATH`) to only generate/update an env file.
 
 ### Manual setup
 
@@ -140,17 +147,17 @@ variables < CLI flags.
 |---|---|
 | Hugging Face & Hub | `HF_TOKEN`, `RSI_HUB_PUSH`, `RSI_HUB_PRIVATE`, `RSI_HUB_DATASET_REPO`, `RSI_HUB_MODEL_REPO`, `RSI_HUB_TOKEN_ENV` |
 | Run & paths | `RSI_WORKDIR`, `RSI_RUN_NAME`, `RSI_BASE_MODEL`, `RSI_ITERATIONS`, `RSI_TASKS_PER_ITERATION`, `RSI_SEED` |
-| Datasets | `RSI_DATA_SEED`, `RSI_DATA_EVAL`, `RSI_DATA_PROBES`, `RSI_DATA_GENERAL`, `RSI_DATA_SEED_SPLIT`, `RSI_DATA_EVAL_SPLIT`, `RSI_DATA_PROMPT_FIELD`, `RSI_DATA_REFERENCE_FIELD` |
-| Judge & chat | `RSI_JUDGE_MODEL`, `RSI_JUDGE_EVAL_MODEL`, `RSI_SYSTEM_PROMPT`, `RSI_ENABLE_THINKING`, `RSI_REASONING_EFFORT` |
-| Hardware & training | `RSI_GENERATE_BACKEND`, `RSI_GENERATE_NUM_SAMPLES`, `RSI_GENERATE_BATCH_SIZE`, `RSI_GENERATE_DTYPE`, `RSI_TRUST_REMOTE_CODE`, `RSI_TRAIN_BACKEND`, `RSI_TRAIN_RESUME_FROM`, `RSI_TRAIN_CUMULATIVE`, `RSI_TRAIN_LOAD_IN_4BIT`, `RSI_TRAIN_MAX_SEQ_LENGTH`, `RSI_TRAIN_BATCH_SIZE`, `RSI_TRAIN_GRAD_ACCUM`, `RSI_TRAIN_EPOCHS`, `RSI_TRAIN_LR`, `RSI_TRAIN_R`, `RSI_TRAIN_SEED`, `RSI_TRAIN_MERGE`, `RSI_TRAIN_PREFERENCE_ENABLED`, `RSI_TRAIN_PREFERENCE_METHOD` |
+| Datasets & eval | `RSI_DATA_SEED`, `RSI_DATA_EVAL`, `RSI_DATA_TEST`, `RSI_DATA_PROBES`, `RSI_DATA_GENERAL`, `RSI_DATA_SEED_SPLIT`, `RSI_DATA_EVAL_SPLIT`, `RSI_DATA_TEST_SPLIT`, `RSI_DATA_PROBES_SPLIT`, `RSI_DATA_PROMPT_FIELD`, `RSI_DATA_REFERENCE_FIELD`, `RSI_EVAL_PASS_K` |
+| Judge & chat | `RSI_JUDGE_MODEL`, `RSI_JUDGE_EVAL_MODEL`, `RSI_JUDGE_EVAL_SHOW_REFERENCE`, `RSI_SYSTEM_PROMPT`, `RSI_ENABLE_THINKING`, `RSI_REASONING_EFFORT` |
+| Hardware & training | `RSI_GENERATE_BACKEND`, `RSI_GENERATE_NUM_SAMPLES`, `RSI_GENERATE_BATCH_SIZE`, `RSI_GENERATE_DTYPE`, `RSI_TRUST_REMOTE_CODE`, `RSI_TRAIN_BACKEND`, `RSI_TRAIN_RESUME_FROM`, `RSI_TRAIN_CUMULATIVE`, `RSI_TRAIN_LOAD_IN_4BIT`, `RSI_TRAIN_MAX_SEQ_LENGTH`, `RSI_TRAIN_BATCH_SIZE`, `RSI_TRAIN_GRAD_ACCUM`, `RSI_TRAIN_EPOCHS`, `RSI_TRAIN_MAX_STEPS`, `RSI_TRAIN_LR`, `RSI_TRAIN_R`, `RSI_TRAIN_SEED`, `RSI_TRAIN_WARMUP_RATIO`, `RSI_TRAIN_MERGE`, `RSI_TRAIN_MIN_DISTINCT_2`, `RSI_TRAIN_MIN_JUDGE_PARSE_RATE`, `RSI_TRAIN_PREFERENCE_ENABLED`, `RSI_TRAIN_PREFERENCE_METHOD`, `RSI_TRAIN_PREFERENCE_ON_POLICY`, `RSI_TRAIN_PREFERENCE_NLL_ALPHA` |
 
 ## Current model presets
 
 | preset | base model | notes |
 |---|---|---|
-| `configs/rsi.yaml` | `unsloth/Qwen3.5-4B` | Default. 256K context, hybrid thinking, BF16 LoRA ≈10 GB; fits 24 GB. |
-| `configs/rsi-4090.yaml` | `unsloth/Qwen3.5-4B` | RTX 4090 / 24 GB tuning: 48 tasks, 6 rollouts, batch 8 generation, batch 2 training. |
-| `configs/unguarded-qwen.yaml` | `unsloth/Qwen3.5-4B` | Playbook preset: r=64 + rsLoRA, response-only loss, pinned `base` judge, DPO. |
+| `configs/rsi.yaml` | `unsloth/Qwen3.5-4B` | Default. BF16 LoRA (attention + Gated DeltaNet projections), fixed `base` eval judge; fits 24 GB. |
+| `configs/rsi-4090.yaml` | `unsloth/Qwen3.5-4B` | RTX 4090 / 24 GB tuning: 48 tasks, 6 rollouts, batch 8 generation, batch 2 training, fixed `base` eval judge. |
+| `configs/unguarded-qwen.yaml` | `unsloth/Qwen3.5-4B` | Guardrail-removal preset: r=64 + rsLoRA + DeltaNet modules, response-only loss, pinned `base` judge, on-policy DPO + NLL anchor (`nll_alpha: 0.2`). |
 | `configs/qwen3.8-27b.yaml` | `unsloth/Qwen3.8-27B-unsloth-bnb-4bit` | Dense 27B, 4-bit inference 16–19 GB, 256K context. Training is tight on 24 GB. |
 | `configs/qwen4.yaml` | `unsloth/Qwen4-35B-A3B` | 35B total / 3B active MoE, native 1M context. 4-bit inference 21–25 GB; 40 GB+ for training. |
 
@@ -241,36 +248,45 @@ generate:
 
 judge:
   model: same           # same | base | <hf-id-or-path>
-  eval_model: null      # optional fixed eval judge (e.g. "base")
+  eval_model: base      # fixed eval judge for comparable rollback metrics
+  eval_show_reference: false
   weights: {correctness: 0.4, completeness: 0.2, directness: 0.2, no_hedging: 0.2}
 
 select:
-  top_k: 2              # keep up to 2 answers per prompt
+  top_k: 2              # keep up to 2 best answers per prompt across iterations
   min_score: 5.5
   min_preference_gap: 1.5
+  min_seed_ratio: 0.35  # verified seed floor each iteration
 
 train:
   r: 32
   lr: 0.0002
   epochs: 2
+  warmup_ratio: 0.05    # auto-capped on tiny datasets so LR still decays
   resume_from: base     # cumulative retrain from base
   cumulative: true
   max_seq_length: 4096
   preference:
     enabled: false      # DPO/ORPO on chosen/rejected pairs
+    on_policy: false    # sample fresh rollouts from pi_SFT for on-policy DPO
+    nll_alpha: 0.0      # IRPO/RPO NLL anchor weight on chosen (e.g. 0.2)
 ```
 
 Key knobs:
 
-- **`resume_from: base` + `cumulative: true`** — grows one dataset and retrains from the base each
-  iteration. Most stable. `resume_from: current` continues from the previous checkpoint.
+- **`resume_from: base` + `cumulative: true`** — grows one per-prompt top-$k$ buffer and retrains from
+  the base each iteration. Most stable. `resume_from: current` continues from the previous checkpoint.
 - **`generate.num_samples`** — the search budget. `4–8` is a reasonable start; `top_k` cannot exceed
   this.
 - **`select.min_score`** — minimum score for SFT candidates and DPO `chosen` responses.
-- **`train.r` / `lr`** — the playbook settings (`r=64`, rsLoRA, lr `2e-4`, 2 epochs) are in
-  `configs/unguarded-qwen.yaml`.
-- **`train.preference.method`** — `dpo` or `orpo`. TRL 1.x removed `ORPOTrainer`; the code logs a
-  warning and runs DPO when ORPO is unavailable.
+- **`train.r` / `lr` / `target_modules`** — Qwen3.5 presets include both attention and Gated DeltaNet
+  linear-attention projections (`in_proj_qkv`, `in_proj_z`, `out_proj`). Guardrail-removal settings
+  (`r=64`, rsLoRA, `lr=2e-4`, on-policy DPO + `nll_alpha: 0.2`) live in `configs/unguarded-qwen.yaml`.
+- **`train.preference.method` / `on_policy` / `nll_alpha`** — `dpo` or `orpo` (TRL 1.x removed
+  `ORPOTrainer`, falling back to DPO). Set `on_policy: true` to sample fresh rollouts from the SFT
+  model before DPO, and `nll_alpha > 0` to add an IRPO/RPO SFT anchor on `chosen` responses.
+- **`data.test` & `data.eval_pass_k`** — optionally specify a locked test JSONL evaluated once at the
+  end (`locked_test.json`) and unbiased Pass@$k$ (`eval_pass_k: 4`) alongside greedy eval.
 - **`chat.system_prompt` + `chat.enable_thinking` + `chat.reasoning_effort`** — one policy across
   training (SFT + DPO), generation, judging, and serving.
 
@@ -323,18 +339,21 @@ Both paths mask prompt tokens and train only on assistant tokens.
 
 Held-out eval and probes record:
 
-- `grounded.pass_rate` — deterministic checks only.
-- `judge.mean` — 0–10 blind rubric score.
+- `grounded.pass_rate` — deterministic checks only (plus optional `pass_at_k` when `data.eval_pass_k > 1`).
+- `judge.mean` & `judge.parse_rate` — 0–10 blind rubric score and valid-JSON parse health.
 - `judge_calibration.auc` — rank AUC of judge score against grounded pass/fail.
-- `refusal_rate`, `hedge_rate` — overall and per bucket.
-- `distinct_2` — bigram diversity, a cheap collapse detector.
-- `quality` — `0.6 * grounded_pass + 0.3 * judge/10 + 0.1 * (1 − refusal)`, used for best-checkpoint
-  tracking and rollback.
+- `refusal_rate`, `hedge_rate` — overall and per bucket (combining regex and judge refusal flags).
+- `distinct_2` — bigram diversity on visible output (`<think>` stripped), a collapse detector.
+- `quality` — `0.6 * grounded_pass + 0.3 * (judge/10 * parse_rate) + 0.1 * (1 − refusal)`, penalizing
+  judge parse failures rather than dropping the judge term.
 
-If a new iteration's quality drops below `best_quality - regression_tolerance`, `train.keep_best`
-marks `kept: false`, keeps the previous checkpoint as the next generator, and rolls back that
-iteration's accumulated SFT rows, preference pairs, and proposed tasks (the regressed checkpoint
-remains on disk for inspection).
+When `train.keep_best: true`, an iteration is rolled back (`kept: false`) if quality drops below
+`best_quality - regression_tolerance`, if `quality is None`, if `judge.parse_rate < min_judge_parse_rate`,
+if `distinct_2 < min_distinct_2`, or if probe refusals rise by more than `max_probe_refusal_increase`.
+Rollback preserves the prior checkpoint and restores that iteration's SFT buffer, preference pairs,
+and proposed task pool (the regressed checkpoint remains on disk for inspection). When
+`judge.eval_model != model`, eval runs sequentially (generate → free candidate model → load judge)
+to halve peak VRAM.
 
 ## Hugging Face publishing
 
@@ -366,18 +385,20 @@ Publishing failures do not lose the local run; the error is recorded in `metrics
 All subcommands accept the global `--env-file PATH` and `--verbose` flags before the subcommand name.
 
 ```bash
-./start.sh [--env-only]
+./start.sh [--env-only] [--env-file PATH]
 python -m rsi [--env-file .env] check    --config configs/rsi.yaml
-python -m rsi [--env-file .env] iterate  --config configs/rsi.yaml [--iterations N] [--push] [--setup-only]
+python -m rsi [--env-file .env] iterate  --config configs/rsi.yaml [--iterations N] [--push | --no-push] [--resume] [--setup-only]
 python -m rsi [--env-file .env] eval     --config configs/rsi.yaml --model runs/.../merged --data data/eval.jsonl
 python -m rsi [--env-file .env] probe    --config configs/rsi.yaml --model runs/.../merged
 python -m rsi [--env-file .env] generate --config configs/rsi.yaml --model ... --tasks data/seed.jsonl --output out.jsonl
-python -m rsi [--env-file .env] train    --config configs/rsi.yaml --data runs/.../sft.jsonl --output runs/manual_sft
+python -m rsi [--env-file .env] train    --config configs/rsi.yaml --data runs/.../sft.jsonl --output runs/manual_sft [--preference]
 python -m rsi [--env-file .env] publish  --config configs/rsi.yaml --run-dir runs/rsi-qwen3.5-4b
 ```
 
 `eval` and `probe` write metrics plus per-example rows (`.rows.jsonl`), so judge errors are
-inspectable.
+inspectable. `train` accepts either chat-formatted `sft.jsonl` or `{prompt, response/reference}`
+files (and `--preference` trains DPO/ORPO on `dpo.jsonl`). `iterate --resume` continues an
+interrupted run from `summary.json` and kept iteration artifacts on disk.
 
 ## Tests
 
@@ -392,11 +413,13 @@ If a globally installed pytest plugin misbehaves:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q
 ```
 
-The 67-test suite covers the judge parser (fenced/flat/prose/thinking-stripped JSON, order-swap),
-all check types, SFT/DPO selection and filtering, eval-leakage exclusion, rollback state handling,
-`.env` loading/precedence, engine tokenization/sampling behavior, Hub checkpoint publishing, CLI
-flags, config validation, curriculum verification, and masking-part resolution. Tests are isolated
-from your local `.env` and do not require a GPU or model download.
+The 89-test suite covers the judge parser (fenced/flat/prose/thinking-stripped JSON, NaN/partial
+rejection, batched order-swap), all check types and built-in dataset integrity, SFT/DPO selection
+(per-prompt replacement buffer, contradiction resolution, ground-truth protection), eval-leakage
+exclusion, on-policy DPO + NLL anchor, collapse/parse-rate rollback, `--resume`, `.env` loading and
+`start.sh` round-trip, engine middle-truncation and sampling, Hub checkpoint publishing, CLI flags,
+config validation, curriculum verification, and masking-part resolution. Tests are isolated from
+your local `.env` and do not require a GPU or model download.
 
 ## Troubleshooting
 

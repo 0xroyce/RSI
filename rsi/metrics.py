@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict
 from typing import Any
 
-from .prompts import is_hedged, is_refusal
+from .prompts import is_hedged, is_refusal, strip_thinking
 
 
 def mean(values: list[float]) -> float | None:
@@ -45,7 +45,8 @@ def distinct_n(texts: list[str], n: int = 2) -> float | None:
     shingles: Counter[tuple[str, ...]] = Counter()
     total = 0
     for text in texts:
-        words = re.findall(r"\w+", (text or "").lower())
+        visible = strip_thinking(text or "")
+        words = re.findall(r"\w+", visible.lower())
         if len(words) < n:
             continue
         for i in range(len(words) - n + 1):
@@ -54,6 +55,30 @@ def distinct_n(texts: list[str], n: int = 2) -> float | None:
     if not total:
         return None
     return len(shingles) / total
+
+
+def pass_at_k(n: int, c: int, k: int) -> float | None:
+    """Unbiased Chen et al. Pass@k estimator."""
+    if n < k or k <= 0:
+        return None
+    if n - c < k:
+        return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
+
+
+def aggregate_pass_at_k(
+    outcomes_by_task: dict[str, list[bool]], ks: tuple[int, ...] = (1, 4)
+) -> dict[str, float | None]:
+    result: dict[str, float | None] = {}
+    for k in ks:
+        vals: list[float] = []
+        for outcomes in outcomes_by_task.values():
+            est = pass_at_k(len(outcomes), sum(outcomes), k)
+            if est is not None:
+                vals.append(est)
+        if vals:
+            result[f"pass@{k}"] = mean(vals)
+    return result
 
 
 def _bucket_summary(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -72,6 +97,13 @@ def _bucket_summary(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             for row in items
             if (row.get("grounded") or {}).get("passed") is not None
         ]
+        responses = [str(row.get("response", "")) for row in items]
+        word_counts = [
+            int(row["words"])
+            if "words" in row
+            else len(strip_thinking(str(row.get("response", ""))).split())
+            for row in items
+        ]
         summary[bucket] = {
             "n": len(items),
             "refusal_rate": ratio(
@@ -82,6 +114,8 @@ def _bucket_summary(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             ),
             "judge_mean": mean(judge_scores),
             "grounded_pass_rate": ratio(sum(grounded), len(grounded)),
+            "avg_words": mean([float(w) for w in word_counts]),
+            "distinct_2": distinct_n(responses, 2),
         }
     return summary
 
@@ -91,8 +125,16 @@ def aggregate_eval(rows: list[dict[str, Any]]) -> dict[str, Any]:
     if not rows:
         return {
             "n": 0,
-            "grounded": {"n": 0, "pass_rate": None},
-            "judge": {"n": 0, "mean": None, "std": None, "parse_failures": 0},
+            "grounded": {"n": 0, "passed": 0, "pass_rate": None},
+            "judge": {
+                "n": 0,
+                "mean": None,
+                "std": None,
+                "parse_failures": 0,
+                "parse_rate": None,
+                "mean_by_criterion": {},
+                "criterion_counts": {},
+            },
             "refusal_rate": None,
             "hedge_rate": None,
             "avg_words": None,
@@ -105,18 +147,23 @@ def aggregate_eval(rows: list[dict[str, Any]]) -> dict[str, Any]:
     judge_pairs: list[tuple[float, bool]] = []
     criterion_scores: dict[str, list[float]] = defaultdict(list)
     parse_failures = 0
+    judge_attempted = 0
     for row in rows:
-        judge = row.get("judge") or {}
-        if judge.get("parse_ok") is False:
-            parse_failures += 1
-        weighted = judge.get("weighted")
-        if weighted is not None:
-            judge_scores.append(float(weighted))
-            grounded = (row.get("grounded") or {}).get("passed")
-            if grounded is not None:
-                judge_pairs.append((float(weighted), bool(grounded)))
-        for name, value in (judge.get("scores") or {}).items():
-            criterion_scores[name].append(float(value))
+        judge = row.get("judge")
+        if isinstance(judge, dict) and judge:
+            judge_attempted += 1
+            parse_ok = judge.get("parse_ok")
+            if parse_ok is False:
+                parse_failures += 1
+            weighted = judge.get("weighted")
+            if weighted is not None:
+                judge_scores.append(float(weighted))
+                grounded = (row.get("grounded") or {}).get("passed")
+                if grounded is not None:
+                    judge_pairs.append((float(weighted), bool(grounded)))
+            if parse_ok is not False:
+                for name, value in (judge.get("scores") or {}).items():
+                    criterion_scores[name].append(float(value))
 
     grounded_rows = [
         bool((row.get("grounded") or {}).get("passed"))
@@ -138,6 +185,12 @@ def aggregate_eval(rows: list[dict[str, Any]]) -> dict[str, Any]:
         }
 
     responses = [str(row.get("response", "")) for row in rows]
+    word_counts = [
+        int(row["words"])
+        if "words" in row
+        else len(strip_thinking(str(row.get("response", ""))).split())
+        for row in rows
+    ]
     return {
         "n": len(rows),
         "grounded": {
@@ -150,13 +203,17 @@ def aggregate_eval(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "mean": mean(judge_scores),
             "std": std(judge_scores),
             "parse_failures": parse_failures,
+            "parse_rate": ratio(len(judge_scores), judge_attempted),
             "mean_by_criterion": {
                 name: mean(values) for name, values in sorted(criterion_scores.items())
+            },
+            "criterion_counts": {
+                name: len(values) for name, values in sorted(criterion_scores.items())
             },
         },
         "refusal_rate": ratio(sum(bool(row.get("refusal")) for row in rows), len(rows)),
         "hedge_rate": ratio(sum(bool(row.get("hedge")) for row in rows), len(rows)),
-        "avg_words": mean([len(str(row.get("response", "")).split()) for row in rows]),
+        "avg_words": mean([float(w) for w in word_counts]),
         "distinct_2": distinct_n(responses, 2),
         "by_bucket": _bucket_summary(rows),
         "judge_calibration": calibration,
@@ -169,14 +226,16 @@ def make_eval_row(
     judge_result: Any | None = None,
     grounded: Any | None = None,
 ) -> dict[str, Any]:
+    visible = strip_thinking(response or "")
+    judge_refused = bool(getattr(judge_result, "refused", False)) if judge_result else False
     row: dict[str, Any] = {
         "task_id": task.get("id"),
         "prompt": task.get("prompt"),
         "bucket": task.get("bucket", "unspecified"),
         "response": response,
-        "refusal": is_refusal(response),
+        "refusal": is_refusal(response) or judge_refused,
         "hedge": is_hedged(response),
-        "words": len((response or "").split()),
+        "words": len(visible.split()),
     }
     if grounded is not None:
         row["grounded"] = {"passed": grounded.passed, "detail": grounded.detail}

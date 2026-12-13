@@ -229,3 +229,90 @@ def test_preference_dataset_passes_chat_template_kwargs_and_templateless():
     )
     assert isinstance(plain_ds[0]["prompt"], str)
     assert plain_ds[0]["chosen"] == "4"
+
+
+def test_curriculum_clean_checks_and_verify_proposal_guards():
+    from rsi.curriculum import _clean_checks, _verify_proposal
+
+    # Rejects empty exact answers, trivial catch-all regexes, syntax errors, and assert-less python tests
+    assert _clean_checks({"type": "exact", "answer": "   "}) is None
+    assert _clean_checks({"type": "regex", "pattern": ".*"}) is None
+    assert _clean_checks({"type": "regex", "pattern": "[invalid"}) is None
+    assert _clean_checks({"type": "python", "test": "pass"}) is None
+    assert _clean_checks({"type": "python", "test": "def bad(:"}) is None
+    assert _clean_checks({"type": "python", "test": "assert f(1) == 2"}) == {
+        "type": "python",
+        "test": "assert f(1) == 2",
+    }
+
+    # Consistent proposal check kept, but model-proposed reference moved to meta so judge never trusts it
+    task = {
+        "prompt": "What is 6 * 7?",
+        "reference": "42",
+        "checks": {"type": "exact", "answer": "42"},
+        "meta": {},
+    }
+    verified = _verify_proposal(task)
+    assert verified["checks"] == {"type": "exact", "answer": "42"}
+    assert verified["reference"] is None
+    assert verified["meta"]["proposed_reference"] == "42"
+
+
+def test_effective_warmup_steps_and_probe_template_kwargs():
+    from rsi.train import _effective_warmup_steps, _ensure_unsloth_peft, _probe_template_kwargs
+
+    # Tiny run: warmup capped at est_steps // 4 so schedule actually decays
+    est, warmup = _effective_warmup_steps(
+        num_rows=16,
+        batch_size=2,
+        grad_accum=4,
+        epochs=2.0,
+        max_steps=-1,
+        warmup_steps=10,
+        warmup_ratio=0.05,
+    )
+    assert est == 4
+    assert warmup == 1
+
+    # Single-step run gets 0 warmup
+    assert _effective_warmup_steps(
+        num_rows=2, batch_size=2, grad_accum=1, epochs=1.0, max_steps=-1, warmup_steps=5, warmup_ratio=0.1
+    ) == (1, 0)
+
+    # _ensure_unsloth_peft returns existing PEFT model unchanged without double wrapping
+    already_peft = SimpleNamespace(peft_config={"default": object()})
+    assert _ensure_unsloth_peft(already_peft, load_config("configs/rsi.yaml")) is already_peft
+
+    # _probe_template_kwargs keeps supported kwargs and drops rejected ones
+    class SelectiveTok:
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=None):
+            return "ok"
+
+    supported = _probe_template_kwargs(SelectiveTok(), False, "low")
+    assert supported == {"enable_thinking": False}
+
+
+def test_preference_config_nll_anchor_and_orpo_trainer_omits_ref_model():
+    import pytest
+
+    pytest.importorskip("trl")
+    from rsi.train import _make_preference_trainer, _preference_config
+
+    cfg = load_config("configs/unguarded-qwen.yaml")
+    cfg.train.preference.nll_alpha = 0.2
+    dpo_args = _preference_config(
+        cfg, __import__("pathlib").Path("/tmp/rsi-test-dpo"), "dpo", num_pairs=40
+    )
+    if hasattr(dpo_args, "loss_type") and hasattr(dpo_args, "loss_weights"):
+        assert list(dpo_args.loss_type) == ["sigmoid", "sft"]
+        assert list(dpo_args.loss_weights) == [1.0, 0.2]
+
+    # ORPO-like trainer without ref_model parameter must not receive ref_model
+    seen: dict[str, object] = {}
+
+    class FakeORPO:
+        def __init__(self, model, args, train_dataset, processing_class=None):
+            seen["keys"] = ("model", "args", "train_dataset", "processing_class")
+
+    _make_preference_trainer(FakeORPO, object(), object(), dpo_args, [])
+    assert "keys" in seen

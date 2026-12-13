@@ -9,13 +9,25 @@ from typing import Any
 
 from . import __version__
 from .config import ConfigError, load_config, validate_config
-from .data import load_tasks, read_jsonl, write_jsonl
+from .data import (
+    exclude_eval_leakage,
+    load_tasks,
+    normalize_sft_rows,
+    read_jsonl,
+    write_jsonl,
+)
 from .engine import make_engine
 from .env import load_dotenv
 from .evaluate import evaluate_model, probe_model
-from .judge import Judge
+from .loop import _seed_backends, judge_for
 from .prompts import is_hedged, is_refusal
-from .train import train_sft, unsloth_available
+from .scoring import quality_from_metrics
+from .train import (
+    resolve_masking_parts,
+    train_preference,
+    train_sft,
+    unsloth_available,
+)
 
 log = logging.getLogger("rsi")
 
@@ -26,23 +38,6 @@ def _setup_logging(verbose: bool) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
     )
-
-
-def _judge_for(
-    cfg: Any, engine: Any, *, for_eval: bool = False
-) -> tuple[Judge | None, Any | None]:
-    model = (
-        cfg.judge.eval_model or cfg.judge.model
-        if for_eval
-        else cfg.judge.model
-    )
-    if model in {"", "same"}:
-        return Judge(engine, cfg.judge), None
-    target = cfg.base_model if model == "base" else model
-    if target == getattr(engine, "model_name", None):
-        return Judge(engine, cfg.judge), None
-    extra = make_engine(cfg, target)
-    return Judge(extra, cfg.judge), extra
 
 
 def _print_json(payload: Any) -> None:
@@ -56,6 +51,10 @@ def _load_cfg(args: argparse.Namespace) -> Any:
 def cmd_check(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
     failures: list[str] = []
+    warnings: list[str] = []
+    seed_tasks: list[dict[str, Any]] = []
+    eval_tasks: list[dict[str, Any]] = []
+    probe_tasks: list[dict[str, Any]] = []
     for label, source, split in (
         ("seed", cfg.data.seed, cfg.data.seed_split),
         ("eval", cfg.data.eval, cfg.data.eval_split),
@@ -70,25 +69,68 @@ def cmd_check(args: argparse.Namespace) -> int:
             print(f"{label}: {len(tasks)} tasks from {source}")
             if not tasks:
                 failures.append(f"{label} set is empty")
+            if label == "seed":
+                seed_tasks = tasks
+            else:
+                eval_tasks = tasks
         except Exception as exc:
             failures.append(f"{label}: {exc}")
+    if cfg.data.test:
+        try:
+            test_tasks = load_tasks(
+                cfg.data.test,
+                split=cfg.data.test_split,
+                prompt_field=cfg.data.prompt_field,
+                reference_field=cfg.data.reference_field,
+            )
+            print(f"test (locked): {len(test_tasks)} tasks from {cfg.data.test}")
+        except Exception as exc:
+            failures.append(f"test: {exc}")
     if cfg.data.probes:
         try:
-            probes = load_tasks(
+            probe_tasks = load_tasks(
                 cfg.data.probes,
-                split=cfg.data.seed_split,
+                split=cfg.data.probes_split or cfg.data.seed_split,
                 prompt_field=cfg.data.prompt_field,
                 reference_field=cfg.data.reference_field,
             )
             buckets: dict[str, int] = {}
-            for probe in probes:
+            for probe in probe_tasks:
                 buckets[probe["bucket"]] = buckets.get(probe["bucket"], 0) + 1
-            print(f"probes: {len(probes)} prompts, buckets={buckets}")
+            print(f"probes: {len(probe_tasks)} prompts, buckets={buckets}")
         except Exception as exc:
             failures.append(f"probes: {exc}")
+    if cfg.data.general and not Path(cfg.data.general).exists():
+        failures.append(f"general data not found: {cfg.data.general}")
+    if seed_tasks and eval_tasks:
+        clean_seeds = exclude_eval_leakage(
+            seed_tasks, [*eval_tasks, *probe_tasks], threshold=cfg.data.leakage_threshold
+        )
+        if not clean_seeds:
+            failures.append("all seed tasks removed by eval/probe leakage filter")
+        elif len(clean_seeds) < len(seed_tasks):
+            warnings.append(
+                f"{len(seed_tasks) - len(clean_seeds)} seed task(s) overlap eval/probes and will be filtered"
+            )
+    try:
+        resolve_masking_parts(cfg.base_model, cfg)
+    except ValueError as exc:
+        failures.append(str(exc))
+
+    has_unsloth = unsloth_available()
+    if cfg.train.backend == "unsloth" and not has_unsloth:
+        failures.append("train.backend=unsloth but Unsloth is not importable")
+    has_token = bool(os.environ.get(cfg.hub.token_env))
+    if cfg.hub.push and not has_token:
+        warnings.append(
+            f"hub.push=true and {cfg.hub.token_env} is unset (will rely on cached `hf auth login`)"
+        )
+
     print(f"base_model: {cfg.base_model}")
-    print(f"hf_token set: {bool(os.environ.get(cfg.hub.token_env))}")
-    print(f"unsloth importable: {unsloth_available()}")
+    print(f"hf_token set: {has_token}")
+    print(f"unsloth importable: {has_unsloth}")
+    for warn in warnings:
+        print(f"WARNING: {warn}")
     if failures:
         print("\nFAILED:")
         for failure in failures:
@@ -112,9 +154,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     )
     if args.limit:
         tasks = tasks[: args.limit]
+    _seed_backends(cfg.seed)
     engine = make_engine(cfg, args.model)
     judge, judge_engine = (
-        (None, None) if args.no_judge else _judge_for(cfg, engine, for_eval=True)
+        (None, None) if args.no_judge else judge_for(cfg, engine, for_eval=True)
     )
     try:
         metrics, rows = evaluate_model(
@@ -128,6 +171,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if judge_engine is not None:
             judge_engine.close()
         engine.close()
+    metrics["quality"] = quality_from_metrics(metrics)
     _print_json(metrics)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -144,12 +188,13 @@ def cmd_probe(args: argparse.Namespace) -> int:
         return 1
     tasks = load_tasks(
         args.data or cfg.data.probes,
-        split=cfg.data.seed_split,
+        split=cfg.data.probes_split or cfg.data.seed_split,
         prompt_field=cfg.data.prompt_field,
         reference_field=cfg.data.reference_field,
     )
     if args.limit:
         tasks = tasks[: args.limit]
+    _seed_backends(cfg.seed)
     engine = make_engine(cfg, args.model)
     try:
         metrics, rows = probe_model(
@@ -184,7 +229,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
     )
     if args.limit:
         tasks = tasks[: args.limit]
-    engine = make_engine(cfg, args.model)
+    _seed_backends(cfg.seed)
+    model_name = args.model or cfg.base_model
+    engine = make_engine(cfg, model_name)
     samples = args.samples or cfg.generate.num_samples
     temperature = (
         cfg.generate.temperature if args.temperature is None else args.temperature
@@ -217,6 +264,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 "bucket": task.get("bucket"),
                 "response": response,
                 "sample_idx": sample_idx,
+                "iteration": 0,
+                "model": model_name,
                 "refusal": is_refusal(response),
                 "hedge": is_hedged(response),
             }
@@ -228,13 +277,37 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
 def cmd_train(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
-    rows = read_jsonl(args.data)
-    path = train_sft(
-        cfg,
-        rows,
-        args.output,
-        base_model=args.base_model,
-    )
+    raw_rows = read_jsonl(args.data)
+    if args.preference:
+        pairs = [
+            r
+            for r in raw_rows
+            if isinstance(r.get("prompt"), str)
+            and isinstance(r.get("chosen"), str)
+            and isinstance(r.get("rejected"), str)
+        ]
+        if not pairs:
+            raise ConfigError(
+                f"No valid preference pairs (prompt/chosen/rejected) in {args.data}"
+            )
+        path = train_preference(
+            cfg,
+            pairs,
+            args.base_model or cfg.base_model,
+            args.output,
+        )
+    else:
+        rows = normalize_sft_rows(raw_rows, cfg.chat.system_prompt)
+        if not rows:
+            raise ConfigError(
+                f"No usable SFT rows (messages, prompt/response, or prompt/reference) in {args.data}"
+            )
+        path = train_sft(
+            cfg,
+            rows,
+            args.output,
+            base_model=args.base_model,
+        )
     print(f"trained model: {path}")
     return 0
 
@@ -247,27 +320,38 @@ def cmd_iterate(args: argparse.Namespace) -> int:
         cfg.workdir = args.workdir
     if args.setup_only:
         cfg.iterations = 0
-    push = args.push if args.push is not None else cfg.hub.push
-    if push:
+    elif args.iterations is not None:
+        cfg.iterations = args.iterations
+    if args.no_push:
+        cfg.hub.push = False
+        push = False
+    elif args.push:
         cfg.hub.push = True
-        validate_config(cfg)
+        push = True
+    else:
+        push = cfg.hub.push
+    validate_config(cfg)
     from .loop import run_loop
 
-    iterations = 0 if args.setup_only else args.iterations
     run_dir = run_loop(
         cfg,
-        iterations=iterations,
+        iterations=cfg.iterations,
         push=push,
+        resume=bool(args.resume),
     )
     history = json.loads((run_dir / "summary.json").read_text())
     for entry in history:
         evaluation = entry.get("eval") or {}
+        probes = entry.get("probes") or {}
         judge = evaluation.get("judge") or {}
         grounded = evaluation.get("grounded") or {}
+        cal = evaluation.get("judge_calibration") or {}
         print(
             f"iter {entry['iteration']:>2}  quality={entry.get('quality')}  "
             f"grounded={grounded.get('pass_rate')}  judge={judge.get('mean')}  "
-            f"refusal={evaluation.get('refusal_rate')}  kept={entry.get('kept')}"
+            f"auc={cal.get('auc')}  d2={evaluation.get('distinct_2')}  "
+            f"refusal={evaluation.get('refusal_rate')}  "
+            f"probe_ref={probes.get('refusal_rate')}  kept={entry.get('kept')}"
         )
     print(f"\nrun: {run_dir}")
     return 0
@@ -309,7 +393,9 @@ def build_parser() -> argparse.ArgumentParser:
     iterate.add_argument("--iterations", type=int, default=None)
     iterate.add_argument("--run-name", default=None)
     iterate.add_argument("--workdir", default=None)
-    iterate.add_argument("--push", action="store_true", default=None)
+    iterate.add_argument("--push", action="store_true", default=False)
+    iterate.add_argument("--no-push", action="store_true", default=False)
+    iterate.add_argument("--resume", action="store_true", default=False)
     iterate.add_argument("--setup-only", action="store_true")
     iterate.set_defaults(func=cmd_iterate)
 
@@ -342,11 +428,16 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--temperature", type=float, default=None)
     generate.set_defaults(func=cmd_generate)
 
-    train = sub.add_parser("train", help="train SFT from a JSONL file")
+    train = sub.add_parser("train", help="train SFT or DPO/ORPO from a JSONL file")
     train.add_argument("--config", required=True)
     train.add_argument("--data", required=True)
     train.add_argument("--output", required=True)
     train.add_argument("--base-model", default=None)
+    train.add_argument(
+        "--preference",
+        action="store_true",
+        help="run preference training (DPO/ORPO) instead of SFT",
+    )
     train.set_defaults(func=cmd_train)
 
     publish = sub.add_parser("publish", help="push an existing run to HF")

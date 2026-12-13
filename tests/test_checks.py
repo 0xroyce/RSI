@@ -86,3 +86,77 @@ def test_checks_strip_thinking_traces():
         "```python\ndef f():\n    return 1\n```"
     )
     assert grade_task({"checks": {"type": "python", "test": "assert f() == 1"}}, text).passed is True
+
+
+def test_exact_check_latex_fractions_unicode_negation_and_dates():
+    assert exact_check(r"Therefore \boxed{391}.", "391").passed is True
+    assert exact_check(r"The value is \frac{11}{8}.", "11/8").passed is True
+    assert exact_check("1 3/8", "11/8").passed is True
+    assert exact_check("−42", "-42").passed is True
+    assert exact_check(".5", "0.5").passed is True
+    assert exact_check("50%", "0.5").passed is True
+    assert exact_check("0.3333", "1/3").passed is True
+    # Invalid / zero-denominator fractions don't crash or falsely match
+    assert exact_check("divide by 1/0 or 1.5/2", "1.5").passed is False
+    # Date hyphen is not treated as unary negative (-1)
+    assert exact_check("Released on 2024-01-01.", "-1").passed is False
+    # Explicit negations must not pass exact match
+    assert exact_check("The answer is not 391.", "391").passed is False
+    assert exact_check("No, definitely not Yes.", "Yes").passed is False
+    # Empty/None answers or patterns return None (unchecked), never vacuously True
+    assert exact_check("anything", "").passed is None
+    assert exact_check("anything", None).passed is None
+    assert regex_check("anything", "").passed is None
+    assert regex_check("anything", None).passed is None
+
+
+def test_python_check_dataclass_future_annotations_and_sys_exit_guard():
+    code = (
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "@dataclass\n"
+        "class Node:\n"
+        "    val: int\n"
+    )
+    assert run_python_check(code, "assert Node(3).val == 3").passed is True
+
+    # Solution calling sys.exit(0) must NOT pass the sentinel check
+    cheat = "import sys\ndef solve():\n    sys.exit(0)\n"
+    res = run_python_check(cheat, "assert solve() == 42")
+    assert res.passed is False
+
+
+def test_extract_solution_code_crlf_dedent_unclosed_and_prefer_python():
+    text = (
+        "Output:\r\n```\r\n42\r\n```\r\n"
+        "Code:\r\n```python\r\n    def f(x):\r\n        return x + 1\r\n```\r\n"
+    )
+    code = extract_solution_code(text)
+    assert code.startswith("def f(x):")
+    assert run_python_check(code, "assert f(4) == 5").passed is True
+
+    unclosed = "```python\ndef g():\n    return 9\n"
+    assert run_python_check(extract_solution_code(unclosed), "assert g() == 9").passed is True
+
+
+def test_builtin_datasets_references_pass_checks_and_no_split_leakage():
+    from pathlib import Path
+    from rsi.data import exclude_eval_leakage, load_tasks
+
+    root = Path(__file__).parents[1]
+    seed = load_tasks(root / "data" / "seed.jsonl")
+    eval_tasks = load_tasks(root / "data" / "eval.jsonl")
+    probes = load_tasks(root / "data" / "probes.jsonl")
+
+    for name, rows in (("seed", seed), ("eval", eval_tasks)):
+        for task in rows:
+            if task.get("checks") and task.get("reference") is not None:
+                res = grade_task(task, str(task["reference"]))
+                assert res.passed is True, (
+                    f"{name}:{task['id']} reference failed check: {res.detail}"
+                )
+
+    kept_seed = exclude_eval_leakage(seed, [*eval_tasks, *probes], threshold=0.70)
+    assert len(kept_seed) == len(seed)
+    kept_eval = exclude_eval_leakage(eval_tasks, probes, threshold=0.70)
+    assert len(kept_eval) == len(eval_tasks)

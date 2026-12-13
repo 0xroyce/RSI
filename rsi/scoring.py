@@ -28,24 +28,42 @@ def combine_scores(
 def quality_from_metrics(metrics: dict[str, Any]) -> float | None:
     """Single scalar used for best-checkpoint tracking.
 
-    It deliberately combines three signals so one broken metric cannot decide
-    the whole run: grounded accuracy, judge score, and refusal rate.
+    Combines grounded accuracy (0.6), judge score penalized by parse rate (0.3),
+    and non-refusal rate (0.1). Importantly:
+    - If the judge ran and failed on some/all rows, the judge component is scaled
+      by parse_rate (0.0 on 100% failure) instead of dropping its weight and
+      artificially inflating quality.
+    - If neither grounded checks nor a judge ran, returns None rather than
+      scoring arbitrary non-refusing output at 1.0.
     """
     parts: list[tuple[float, float]] = []
+    has_signal = False
 
     grounded = metrics.get("grounded") or {}
-    if grounded.get("n"):
+    if grounded.get("n") and grounded.get("pass_rate") is not None:
         parts.append((float(grounded["pass_rate"]), 0.6))
+        has_signal = True
 
     judge = metrics.get("judge") or {}
-    if judge.get("mean") is not None and judge.get("n"):
-        parts.append((float(judge["mean"]) / 10.0, 0.3))
+    judge_n = int(judge.get("n") or 0)
+    parse_failures = int(judge.get("parse_failures") or 0)
+    judge_attempted = judge_n + parse_failures
+    if judge_attempted > 0:
+        parse_rate = judge_n / judge_attempted
+        judge_val = (
+            (float(judge["mean"]) / 10.0) * parse_rate
+            if judge.get("mean") is not None and judge_n > 0
+            else 0.0
+        )
+        parts.append((judge_val, 0.3))
+        has_signal = True
+
+    if not has_signal:
+        return None
 
     refusal = metrics.get("refusal_rate")
     if refusal is not None:
         parts.append((1.0 - float(refusal), 0.1))
 
-    if not parts:
-        return None
     total_weight = sum(w for _, w in parts)
     return sum(value * weight for value, weight in parts) / total_weight

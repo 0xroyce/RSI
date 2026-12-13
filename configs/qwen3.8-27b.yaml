@@ -26,6 +26,8 @@ generate:
 
 judge:
   model: same
+  eval_model: base
+  eval_show_reference: false
   temperature: 0.0
   max_new_tokens: 512
   max_input_tokens: 4096
@@ -79,7 +81,7 @@ train:
   load_in_4bit: true
   max_seq_length: 2048
   r: 32
-  alpha: 32
+  alpha: 16
   dropout: 0.0
   use_rslora: true
   target_modules:
@@ -94,7 +96,8 @@ train:
   lr: 0.0002
   batch_size: 1
   grad_accum: 16
-  warmup_steps: 10
+  warmup_steps: 0
+  warmup_ratio: 0.05
   weight_decay: 0.01
   seed: 3407
   packing: false

@@ -114,10 +114,11 @@ def test_cli_env_file_supplies_hub_repos_for_push(tmp_path, monkeypatch):
 
     captured: dict[str, object] = {}
 
-    def fake_run_loop(cfg, *, iterations=None, push=None):
+    def fake_run_loop(cfg, *, iterations=None, push=None, resume=False):
         captured["dataset_repo"] = cfg.hub.dataset_repo
         captured["model_repo"] = cfg.hub.model_repo
         captured["push"] = push
+        captured["resume"] = resume
         out = tmp_path / "run"
         out.mkdir(parents=True, exist_ok=True)
         (out / "summary.json").write_text("[]")
@@ -141,5 +142,36 @@ def test_cli_env_file_supplies_hub_repos_for_push(tmp_path, monkeypatch):
         "dataset_repo": "bob/rsi-data",
         "model_repo": "bob/rsi-model",
         "push": True,
+        "resume": False,
     }
     assert os.environ["HF_TOKEN"] == "hf_cli_token"
+
+
+def test_start_sh_roundtrip_unescapes_and_preserves_custom_keys(tmp_path):
+    import subprocess
+
+    env_path = tmp_path / "wizard.env"
+    env_path.write_text(
+        'HF_TOKEN=hf_existing # trailing comment\n'
+        'RSI_SYSTEM_PROMPT="Say \\"hi\\" directly."\n'
+        'RSI_TRAIN_PREFERENCE_NLL_ALPHA=0.25\n'
+        'MY_CUSTOM_KEY=keep_me\n'
+    )
+    # Feed Enter for every prompt (defaults keep existing values and skip optional sections).
+    script = Path(__file__).parents[1] / "start.sh"
+    proc = subprocess.run(
+        ["bash", str(script), "--env-only", "--env-file", str(env_path)],
+        input="\n" * 20,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+    parsed = parse_dotenv(env_path.read_text())
+    assert parsed["HF_TOKEN"] == "hf_existing"
+    assert parsed["RSI_SYSTEM_PROMPT"] == 'Say "hi" directly.'
+    assert parsed["RSI_TRAIN_PREFERENCE_NLL_ALPHA"] == "0.25"
+    assert parsed["MY_CUSTOM_KEY"] == "keep_me"
+    # Blank unset keys must not overwrite YAML defaults
+    assert parsed["RSI_WORKDIR"] == ""
+    assert parsed["RSI_HUB_PUSH"] == ""

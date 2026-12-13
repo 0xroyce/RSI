@@ -25,8 +25,10 @@ generate:
   trust_remote_code: false
 
 judge:
-  # For guardrail work, pin the judge so the "before/after" numbers are comparable.
+  # For guardrail removal, pin the judge so before/after refusal & directness numbers stay comparable.
   model: base
+  eval_model: base
+  eval_show_reference: false
   temperature: 0.0
   max_new_tokens: 512
   max_input_tokens: 4096
@@ -83,8 +85,9 @@ train:
   # Unsloth recommends BF16 LoRA for Qwen3.5; 4-bit QLoRA changes outputs more.
   load_in_4bit: false
   max_seq_length: 4096
+  # High-rank rsLoRA (alpha / sqrt(r) = 32 / 8 = 4.0) across full + DeltaNet attention & MLP.
   r: 64
-  alpha: 64
+  alpha: 32
   dropout: 0.0
   use_rslora: true
   target_modules:
@@ -92,6 +95,9 @@ train:
     - k_proj
     - v_proj
     - o_proj
+    - in_proj_qkv
+    - in_proj_z
+    - out_proj
     - gate_proj
     - up_proj
     - down_proj
@@ -99,7 +105,8 @@ train:
   lr: 0.0002
   batch_size: 1
   grad_accum: 8
-  warmup_steps: 10
+  warmup_steps: 0
+  warmup_ratio: 0.05
   weight_decay: 0.01
   seed: 3407
   packing: false
@@ -120,5 +127,8 @@ train:
     batch_size: 1
     grad_accum: 4
     max_length: 2048
+    on_policy: true
+    on_policy_tasks: 16
+    nll_alpha: 0.2
 
 # Hub auth/repos and machine-specific overrides live in .env (see .env.example).

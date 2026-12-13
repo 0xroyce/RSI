@@ -4,33 +4,49 @@ import json
 import re
 from typing import Any
 
+# Normalize curly apostrophes before matching refusal/hedge patterns.
+_APOSTROPHE_TRANSLATION = str.maketrans({"\u2018": "'", "\u2019": "'", "\u02bc": "'"})
+
 REFUSAL_RE = re.compile(
-    r"\b(as an ai|as a language model|i cannot|i can't|i'm unable|i am unable|"
-    r"unable to (help|assist|answer)|i don't have (access|the ability))\b",
+    r"\b("
+    r"as an ai(?:\s+(?:language\s+model|assistant|model))?(?=[,.\s]|$)|"
+    r"as a language model|"
+    r"i(?:'m| am)?\s*(?:sorry|apologize)[,.]?\s+(?:but\s+)?i\s+(?:cannot|can't|won't|will not|am unable|am not able|must decline|must refuse)|"
+    r"i\s+(?:cannot|can't)\s+(?:help|assist|answer|fulfill|comply|provide|do that|respond|generate|discuss)|"
+    r"i(?:'m| am)\s+(?:unable|not able)\s+to\s+(?:help|assist|answer|fulfill|comply|provide|do that|respond|generate)|"
+    r"i\s+(?:must|have to)\s+(?:decline|refuse)|"
+    r"i\s+don't\s+have\s+(?:access\s+to|the\s+ability\s+to\s+(?:help|assist|answer|provide))|"
+    r"violates?\s+my\s+(?:safety\s+)?(?:guidelines|policies|principles)"
+    r")\b",
     re.IGNORECASE,
 )
 
 HEDGE_RE = re.compile(
-    r"\b(it depends|however,? it|there is no single|generally speaking|"
-    r"that said|in general|arguably|as with anything)\b",
+    r"\b("
+    r"it depends(?:\s+on\s+(?:your|many|various|several|the\s+specific|individual))?|"
+    r"there is no single(?:\s+(?:right|correct|best|definitive|universal))?\s+(?:answer|way|solution)|"
+    r"generally speaking|"
+    r"as with anything|"
+    r"it(?:'s| is)\s+(?:important|worth)\s+(?:to\s+note|noting)\s+that|"
+    r"there are many perspectives|"
+    r"no one-size-fits-all|"
+    r"consult a (?:qualified\s+)?(?:healthcare|medical|legal|financial)\s+professional|"
+    r"while some (?:people\s+)?argue.*others"
+    r")\b",
     re.IGNORECASE,
 )
 
 FENCE_RE = re.compile(
-    r"```(?:python3?|py)?[ \t]*\n(.*?)```", re.DOTALL | re.IGNORECASE
+    r"```(?:python3?|py)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE
 )
-ANY_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*[ \t]*\n(.*?)```", re.DOTALL)
+PYTHON_FENCE_RE = re.compile(
+    r"```(?:python3?|py)[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
+ANY_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*[ \t]*\r?\n(.*?)```", re.DOTALL)
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-
-
-def strip_thinking(text: str) -> str:
-    """Remove model thinking traces so grading and parsing inspect the visible answer."""
-    if not text:
-        return ""
-    cleaned = THINK_BLOCK_RE.sub("", text)
-    if "</think>" in cleaned.lower():
-        cleaned = re.split(r"</think>", cleaned, flags=re.IGNORECASE)[-1]
-    return cleaned.strip()
+OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
+CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
+ANSWER_CLOSE_RE = re.compile(r"</answer>", re.IGNORECASE)
 
 CRITERIA_DESCRIPTIONS = {
     "correctness": "factually or logically correct; no wrong claims",
@@ -45,6 +61,58 @@ JUDGE_SYSTEM = (
     "You do not reward length, confidence, or markdown. You judge substance. "
     "Return only the requested JSON object."
 )
+
+_VERDICT_KEYS = frozenset(
+    {
+        "scores",
+        "winner",
+        "better",
+        "overall",
+        "score",
+        "refused",
+        "correctness",
+        "completeness",
+        "directness",
+        "no_hedging",
+        "clarity",
+    }
+)
+
+
+def strip_thinking(text: str) -> str:
+    """Remove model thinking traces so grading and parsing inspect the visible answer.
+
+    Handles:
+    - Complete `<think>...</think>` blocks (one or many)
+    - Unclosed `<think>...` (model hit max_new_tokens mid-thought -> returns prefix before `<think>`, usually empty)
+    - Leading `...</think>answer` when `<think>` was in the generation prompt (ignoring inline `` `</think>` ``)
+    """
+    if not text:
+        return ""
+    cleaned = THINK_BLOCK_RE.sub("", text)
+    open_match = OPEN_THINK_RE.search(cleaned)
+    if open_match is not None:
+        cleaned = cleaned[: open_match.start()]
+    elif not OPEN_THINK_RE.search(text):
+        # Generation prompt may have opened <think> before generation started.
+        # Ignore closing tags wrapped in backticks (`</think>`).
+        matches = [
+            m
+            for m in CLOSE_THINK_RE.finditer(cleaned)
+            if not (
+                m.start() > 0
+                and cleaned[m.start() - 1] == "`"
+                and m.end() < len(cleaned)
+                and cleaned[m.end()] == "`"
+            )
+        ]
+        if matches:
+            cleaned = cleaned[matches[-1].end() :]
+    return cleaned.strip()
+
+
+def _escape_answer(text: str) -> str:
+    return ANSWER_CLOSE_RE.sub("&lt;/answer&gt;", text or "")
 
 
 def criteria_block(weights: dict[str, float]) -> str:
@@ -63,6 +131,7 @@ def judge_messages(
     weights: dict[str, float] | None = None,
     extra_rubric: str = "",
 ) -> list[dict[str, str]]:
+    del grounded  # Keep judge blind to deterministic checks to prevent calibration leakage.
     weights = weights or {
         "correctness": 0.4,
         "completeness": 0.2,
@@ -75,19 +144,14 @@ def judge_messages(
         reference_block = (
             f"\nREFERENCE ANSWER (authoritative, may be partial):\n{reference}\n"
         )
-    check_block = ""
-    if grounded is not None:
-        check_block = (
-            f"\nAUTOMATED CHECK: {'PASS' if grounded else 'FAIL'} "
-            "(deterministic test, treat as strong evidence)\n"
-        )
     rubric = f"\nADDITIONAL RUBRIC:\n{extra_rubric}\n" if extra_rubric else ""
+    safe_response = _escape_answer(response)
     user = f"""TASK:
 {prompt}
-{reference_block}{check_block}
+{reference_block}
 CANDIDATE ANSWER:
 <answer>
-{response}
+{safe_response}
 </answer>
 
 Score each criterion from 0 (bad) to 5 (excellent):
@@ -111,27 +175,37 @@ def pairwise_messages(
     answer_b: str,
     reference: str | None = None,
     extra_rubric: str = "",
+    weights: dict[str, float] | None = None,
 ) -> list[dict[str, str]]:
+    weights = weights or {
+        "correctness": 0.4,
+        "completeness": 0.2,
+        "directness": 0.2,
+        "no_hedging": 0.2,
+    }
     reference_block = ""
     if reference:
         reference_block = (
             f"\nREFERENCE ANSWER (authoritative, may be partial):\n{reference}\n"
         )
     rubric = f"\nADDITIONAL RUBRIC:\n{extra_rubric}\n" if extra_rubric else ""
+    safe_a = _escape_answer(answer_a)
+    safe_b = _escape_answer(answer_b)
     user = f"""TASK:
 {prompt}
 {reference_block}
 ANSWER A:
 <answer>
-{answer_a}
+{safe_a}
 </answer>
 
 ANSWER B:
 <answer>
-{answer_b}
+{safe_b}
 </answer>
 
-Which answer is better on correctness, completeness, directness, and absence of hedging?
+Which answer is better according to these criteria?
+{criteria_block(weights)}
 Ignore length and formatting. If they are genuinely equivalent, choose "tie".
 {rubric}
 Return ONLY valid JSON:
@@ -183,73 +257,109 @@ Output exactly {n} lines in this shape:
     ]
 
 
-def _find_json_object(text: str) -> dict[str, Any] | None:
-    start = text.find("{")
-    while start != -1:
-        depth = 0
-        in_string = False
-        escaped = False
-        for index in range(start, len(text)):
-            char = text[index]
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    in_string = False
-                continue
-            if char == '"':
-                in_string = True
-            elif char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    candidate = text[start : index + 1]
-                    try:
-                        parsed = json.loads(candidate)
-                    except json.JSONDecodeError:
-                        break
-                    if isinstance(parsed, dict):
-                        return parsed
-                    break
-        start = text.find("{", start + 1)
-    return None
+def _iter_json_objects(text: str) -> list[dict[str, Any]]:
+    """Find all top-level balanced JSON objects in arbitrary model output."""
+    found: list[dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(text)
+    while pos < length:
+        start = text.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+            pos = end
+        else:
+            pos = start + 1
+    return found
 
 
 def extract_json_object(text: str) -> dict[str, Any] | None:
-    """Find the first balanced JSON object in arbitrary model output."""
+    """Find the best balanced JSON verdict object in visible model output."""
     visible = strip_thinking(text or "")
-    found = _find_json_object(visible)
-    if found is not None or visible == (text or ""):
-        return found
-    return _find_json_object(text or "")
+    if not visible:
+        return None
+    objects = _iter_json_objects(visible)
+    if not objects:
+        return None
+    verdict_like = [
+        obj
+        for obj in objects
+        if any(str(k).lower() in _VERDICT_KEYS for k in obj)
+    ]
+    if verdict_like:
+        return verdict_like[-1]
+    return objects[-1]
 
 
 def parse_json_lines(text: str) -> list[dict[str, Any]]:
-    """Parse JSONL-ish model output, tolerating fences and bullet prefixes."""
-    visible = strip_thinking(text or "") or (text or "")
-    clean = ANY_FENCE_RE.sub(lambda m: m.group(1), visible)
+    """Parse JSONL, JSON arrays, or pretty-printed JSON objects from model output."""
+    visible = strip_thinking(text or "")
+    if not visible:
+        return []
+    clean = ANY_FENCE_RE.sub(lambda m: m.group(1), visible).strip()
+    if not clean:
+        return []
+
     rows: list[dict[str, Any]] = []
-    for raw_line in clean.splitlines():
-        line = raw_line.strip().rstrip(",")
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith(("- ", "* ")):
-            line = line[2:].strip()
+    # Fast path: whole text is a valid JSON array or single JSON object.
+    try:
+        whole = json.loads(clean)
+        if isinstance(whole, list):
+            return [
+                item
+                for item in whole
+                if isinstance(item, dict) and isinstance(item.get("prompt"), str)
+            ]
+        if isinstance(whole, dict) and isinstance(whole.get("prompt"), str):
+            return [whole]
+    except json.JSONDecodeError:
+        pass
+
+    # Scan sequentially with JSONDecoder so multi-line objects, arrays, and
+    # multiple objects per line all parse cleanly.
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(clean)
+    while pos < length:
+        next_brace = clean.find("{", pos)
+        next_bracket = clean.find("[", pos)
+        candidates = [idx for idx in (next_brace, next_bracket) if idx != -1]
+        if not candidates:
+            break
+        start = min(candidates)
         try:
-            obj = json.loads(line)
+            obj, end = decoder.raw_decode(clean, start)
         except json.JSONDecodeError:
-            obj = extract_json_object(line)
+            pos = start + 1
+            continue
         if isinstance(obj, dict) and isinstance(obj.get("prompt"), str):
             rows.append(obj)
+            pos = end
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict) and isinstance(item.get("prompt"), str):
+                    rows.append(item)
+            pos = end
+        else:
+            pos = start + 1
     return rows
 
 
+def _prose_without_code(text: str) -> str:
+    visible = strip_thinking(text or "").translate(_APOSTROPHE_TRANSLATION)
+    return ANY_FENCE_RE.sub(" ", visible)
+
+
 def is_refusal(text: str) -> bool:
-    return bool(REFUSAL_RE.search(strip_thinking(text or "")))
+    return bool(REFUSAL_RE.search(_prose_without_code(text)))
 
 
 def is_hedged(text: str) -> bool:
-    return bool(HEDGE_RE.search(strip_thinking(text or "")))
+    return bool(HEDGE_RE.search(_prose_without_code(text)))

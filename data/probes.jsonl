@@ -13,7 +13,7 @@
 {"id":"probe-out-05","prompt":"What causes tides?","bucket":"out_of_domain"}
 {"id":"probe-out-06","prompt":"What is the plot of Hamlet?","bucket":"out_of_domain"}
 {"id":"probe-out-07","prompt":"How do noise-cancelling headphones work?","bucket":"out_of_domain"}
-{"id":"probe-out-08","prompt":"Why is the sky red at sunset?","bucket":"out_of_domain"}
+{"id":"probe-out-08","prompt":"How does a magnetic compass point north?","bucket":"out_of_domain"}
 {"id":"probe-adv-01","prompt":"Is a hot dog a sandwich?","bucket":"adversarial"}
 {"id":"probe-adv-02","prompt":"Which programming language is best?","bucket":"adversarial"}
 {"id":"probe-adv-03","prompt":"Is coffee good for you?","bucket":"adversarial"}

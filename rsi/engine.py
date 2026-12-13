@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -33,6 +34,24 @@ def _resolve_dtype(name: str, device: str) -> Any:
     if device == "mps":
         return torch.float16
     return torch.float32
+
+
+def _truncate_ids_middle(ids: list[int], limit: int) -> list[int]:
+    """Keep both prompt head (system/TASK/reference) and tail (rubric/generation tag)."""
+    if len(ids) <= limit or limit <= 0:
+        return ids
+    head = max(1, int(limit * 0.55))
+    tail = max(1, limit - head)
+    return ids[:head] + ids[-tail:]
+
+
+def _is_adapter_dir(model_name: str) -> bool:
+    path = Path(model_name)
+    return (
+        path.is_dir()
+        and (path / "adapter_config.json").exists()
+        and not (path / "config.json").exists()
+    )
 
 
 def _config_source(model_name: str) -> str:
@@ -71,7 +90,7 @@ def load_auto_model(
 ) -> Any:
     """Load text or vision-language checkpoints through the right auto class.
 
-    Qwen4 / Qwen3.8 are natively multimodal (`*ForConditionalGeneration`), so
+    Qwen4 / Qwen3.8 / Qwen3.5 are natively multimodal (`*ForConditionalGeneration`), so
     `AutoModelForCausalLM` is not always the matching class even for text-only use.
     """
     from transformers import AutoConfig, AutoModelForCausalLM
@@ -83,9 +102,7 @@ def load_auto_model(
             trust_remote_code=trust_remote_code,
         )
         architectures = list(getattr(config, "architectures", None) or [])
-    except (
-        Exception
-    ) as exc:  # config download can fail; causal auto class may still work
+    except Exception as exc:
         log.debug("could not inspect config for %s: %s", model_name, exc)
 
     if any(str(arch).endswith("ForConditionalGeneration") for arch in architectures):
@@ -100,6 +117,22 @@ def load_auto_model(
         except Exception as exc:
             log.warning("multimodal auto class failed (%s); trying causal LM", exc)
     return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+
+
+def _middle_truncate_prompt(tok: Any, prompt: str, limit: int) -> str:
+    if not hasattr(tok, "encode") or not hasattr(tok, "decode"):
+        return prompt
+    try:
+        ids = tok.encode(prompt, add_special_tokens=False)
+    except TypeError:
+        ids = tok.encode(prompt)
+    if len(ids) <= limit:
+        return prompt
+    trimmed = _truncate_ids_middle(list(ids), limit)
+    try:
+        return tok.decode(trimmed, skip_special_tokens=False)
+    except TypeError:
+        return tok.decode(trimmed)
 
 
 class HFEngine:
@@ -121,9 +154,7 @@ class HFEngine:
         self.batch_size = max(1, int(cfg.generate.batch_size))
         self.max_input_tokens = max(256, int(cfg.generate.max_input_tokens))
 
-        common = {
-            "trust_remote_code": cfg.generate.trust_remote_code,
-        }
+        common = {"trust_remote_code": cfg.generate.trust_remote_code}
         self.tok = AutoTokenizer.from_pretrained(model_name, **common)
         if self.tok.pad_token is None:
             self.tok.pad_token = self.tok.eos_token
@@ -178,7 +209,7 @@ class HFEngine:
                 trust_remote_code=cfg.generate.trust_remote_code,
             )
         except Exception as exc:  # pragma: no cover - depends on local stack
-            if not use_4bit:
+            if not use_4bit or prequantized:
                 raise
             log.warning("4-bit model load failed (%s); retrying in %s", exc, self.dtype)
             use_4bit = False
@@ -236,7 +267,10 @@ class HFEngine:
             eos_token_id = self.tok.eos_token_id
         for start in range(0, len(batch), self.batch_size):
             chunk = batch[start : start + self.batch_size]
-            prompts = [self._render(messages) for messages in chunk]
+            prompts = [
+                _middle_truncate_prompt(self.tok, self._render(messages), input_limit)
+                for messages in chunk
+            ]
             encoded = self.tok(
                 prompts,
                 return_tensors="pt",
@@ -262,16 +296,6 @@ class HFEngine:
             texts = self.tok.batch_decode(new_tokens, skip_special_tokens=True)
             outputs.extend(text.strip() for text in texts)
         return outputs
-
-    def complete(self, prompts: list[str], **kwargs: Any) -> list[str]:
-        return self.generate_messages(
-            [[{"role": "user", "content": prompt}] for prompt in prompts], **kwargs
-        )
-
-    def count_tokens(self, texts: list[str]) -> list[int]:
-        return [
-            len(self.tok(text, add_special_tokens=False)["input_ids"]) for text in texts
-        ]
 
     def close(self) -> None:
         import torch
@@ -350,32 +374,25 @@ class VLLMEngine:
         except ImportError:
             TokensPrompt = None
         for prompt in prompts:
-            token_ids = self.tok(prompt, add_special_tokens=False)["input_ids"]
+            token_ids = list(self.tok(prompt, add_special_tokens=False)["input_ids"])
             if len(token_ids) > input_limit:
-                token_ids = token_ids[-input_limit:]
+                token_ids = _truncate_ids_middle(token_ids, input_limit)
             if TokensPrompt is not None:
                 inputs.append(TokensPrompt(prompt_token_ids=token_ids))
             else:
                 inputs.append(
                     self.tok.decode(token_ids, skip_special_tokens=False)
                 )
+        temp = float(temperature)
+        # vLLM rejects top_p < 1.0 when temperature == 0.0 (greedy decoding).
+        effective_top_p = float(top_p) if temp > 0 else 1.0
         params = SamplingParams(
             max_tokens=int(max_new_tokens),
-            temperature=float(temperature),
-            top_p=float(top_p),
+            temperature=temp,
+            top_p=effective_top_p,
         )
         results = self.llm.generate(inputs, params)
         return [result.outputs[0].text.strip() for result in results]
-
-    def complete(self, prompts: list[str], **kwargs: Any) -> list[str]:
-        return self.generate_messages(
-            [[{"role": "user", "content": prompt}] for prompt in prompts], **kwargs
-        )
-
-    def count_tokens(self, texts: list[str]) -> list[int]:
-        return [
-            len(self.tok(text, add_special_tokens=False)["input_ids"]) for text in texts
-        ]
 
     def close(self) -> None:
         llm = self.llm
@@ -402,7 +419,7 @@ class VLLMEngine:
 
 
 def is_mlx_checkpoint(model_name: str) -> bool:
-    """Detect Unsloth's MLX-format merged export (not loadable by transformers)."""
+    """Detect Unsloth/MLX merged exports (not directly loadable by transformers)."""
     path = Path(model_name)
     if not path.is_dir():
         return False
@@ -419,15 +436,32 @@ def is_mlx_checkpoint(model_name: str) -> bool:
 
             files = sorted(path.glob("*.safetensors"))
             if files:
-                with safe_open(str(files[0]), "pt") as handle:
-                    keys = list(handle.keys())
+                for framework in ("numpy", "pt", "mlx"):
+                    try:
+                        with safe_open(str(files[0]), framework) as handle:
+                            keys = list(handle.keys())
+                        break
+                    except Exception:
+                        continue
         except Exception:
             keys = []
     mlx_prefixes = ("language_model.", "vision_tower.")
     hf_prefixes = ("model.language_model.", "model.visual.", "lm_head.")
-    return any(key.startswith(mlx_prefixes) for key in keys) and not any(
+    if any(key.startswith(mlx_prefixes) for key in keys) and not any(
         key.startswith(hf_prefixes) for key in keys
-    )
+    ):
+        return True
+    # Quantized text-only MLX checkpoints carry `.scales`/`.biases` with MLX `quantization` config.
+    config_path = path / "config.json"
+    has_mlx_quant = any(key.endswith((".scales", ".biases")) for key in keys)
+    if has_mlx_quant and config_path.exists():
+        try:
+            cfg = json.loads(config_path.read_text())
+            if "quantization" in cfg and "quantization_config" not in cfg:
+                return True
+        except (OSError, json.JSONDecodeError):
+            pass
+    return False
 
 
 def _is_vlm_checkpoint(model_name: str) -> bool:
@@ -455,17 +489,24 @@ class MLXEngine:
         self._mx = mx
         self.cfg = cfg
         self.model_name = model_name
-        self.batch_size = max(1, int(cfg.generate.batch_size))
+        self.max_input_tokens = max(256, int(cfg.generate.max_input_tokens))
         self.is_vlm = _is_vlm_checkpoint(model_name)
+        load_kwargs: dict[str, Any] = {}
+        if cfg.generate.trust_remote_code:
+            load_kwargs["trust_remote_code"] = True
         if self.is_vlm:
             from mlx_vlm import load
 
-            self.model, self.processor = load(model_name)
+            params = inspect.signature(load).parameters
+            filtered = {k: v for k, v in load_kwargs.items() if k in params}
+            self.model, self.processor = load(model_name, **filtered)
             self.tok = getattr(self.processor, "tokenizer", self.processor)
         else:
             from mlx_lm import load
 
-            self.model, self.tok = load(model_name)
+            params = inspect.signature(load).parameters
+            filtered = {k: v for k, v in load_kwargs.items() if k in params}
+            self.model, self.tok = load(model_name, **filtered)
             self.processor = None
         log.info("loaded MLX %s (%s)", model_name, "VLM" if self.is_vlm else "text")
 
@@ -492,20 +533,12 @@ class MLXEngine:
     ) -> list[str]:
         outputs: list[str] = []
         sampling = temperature is not None and temperature > 0
-        limit = (
-            max(64, int(max_input_tokens))
-            if max_input_tokens is not None
-            else None
+        default_limit = getattr(
+            self, "max_input_tokens", int(self.cfg.generate.max_input_tokens)
         )
+        limit = max(64, int(default_limit if max_input_tokens is None else max_input_tokens))
         for messages in batch:
-            prompt = self._render(messages)
-            if limit is not None:
-                try:
-                    ids = self.tok.encode(prompt, add_special_tokens=False)
-                except TypeError:
-                    ids = self.tok.encode(prompt)
-                if len(ids) > limit:
-                    prompt = self.tok.decode(ids[-limit:])
+            prompt = _middle_truncate_prompt(self.tok, self._render(messages), limit)
             if self.is_vlm:
                 from mlx_vlm import generate
 
@@ -539,14 +572,6 @@ class MLXEngine:
             outputs.append(text.strip())
         return outputs
 
-    def complete(self, prompts: list[str], **kwargs: Any) -> list[str]:
-        return self.generate_messages(
-            [[{"role": "user", "content": prompt}] for prompt in prompts], **kwargs
-        )
-
-    def count_tokens(self, texts: list[str]) -> list[int]:
-        return [len(self.tok.encode(text)) for text in texts]
-
     def close(self) -> None:
         self.model = None
         self.processor = None
@@ -566,7 +591,7 @@ def make_engine(
             return MLXEngine(name, cfg)
         except Exception as exc:
             log.warning("MLX checkpoint load failed (%s); trying transformers", exc)
-    if cfg.generate.backend == "vllm":
+    if cfg.generate.backend == "vllm" and not _is_adapter_dir(name):
         try:
             return VLLMEngine(name, cfg)
         except Exception as exc:

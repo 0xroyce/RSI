@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import copy
 import gc
+import hashlib
 import importlib.metadata
 import json
 import logging
+import math
 import random
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -24,10 +28,18 @@ from .data import (
     exclude_eval_leakage,
     load_tasks,
     mix_general,
+    read_jsonl,
+    update_sft_buffer,
     write_jsonl,
 )
 from .engine import make_engine
-from .evaluate import evaluate_model, probe_model
+from .evaluate import (
+    evaluate_model,
+    evaluate_pass_at_k,
+    generate_eval_responses,
+    probe_model,
+    score_eval_responses,
+)
 from .hub import publish_iteration, run_card
 from .judge import Judge
 from .metrics import mean, ratio, std
@@ -53,12 +65,52 @@ def _versions() -> dict[str, Any]:
         "datasets",
         "huggingface_hub",
         "unsloth",
+        "bitsandbytes",
+        "vllm",
+        "mlx",
+        "mlx-lm",
+        "mlx-vlm",
     ):
         try:
             info[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
             info[package] = None
     return info
+
+
+def _git_provenance() -> dict[str, Any]:
+    info: dict[str, Any] = {"sha": None, "dirty": None}
+    try:
+        sha = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if sha.returncode == 0:
+            info["sha"] = sha.stdout.strip()
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if dirty.returncode == 0:
+            info["dirty"] = bool(dirty.stdout.strip())
+    except Exception:
+        pass
+    return info
+
+
+def _file_sha256(path: str | None) -> str | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -85,15 +137,52 @@ def _seed_backends(seed: int) -> None:
             pass
 
 
+def judge_for(
+    cfg: RSIConfig, engine: Any, *, for_eval: bool = False
+) -> tuple[Judge, Any | None]:
+    """Resolve the judge (reusing `engine` whenever target matches loaded model)."""
+    model = (
+        cfg.judge.eval_model or cfg.judge.model
+        if for_eval
+        else cfg.judge.model
+    )
+    if model in {"", "same"}:
+        return Judge(engine, cfg.judge), None
+    target = cfg.base_model if model == "base" else model
+    if target == getattr(engine, "model_name", None):
+        return Judge(engine, cfg.judge), None
+    extra = make_engine(cfg, target)
+    return Judge(extra, cfg.judge), extra
+
+
+def _effective_eval_judge_target(cfg: RSIConfig, model_name: str) -> str | None:
+    """Return the separate judge model name if eval judge differs from `model_name`, else None."""
+    choice = cfg.judge.eval_model or cfg.judge.model
+    if choice in {"", "same"}:
+        return None
+    target = cfg.base_model if choice == "base" else choice
+    if target == model_name:
+        return None
+    return target
+
+
 class RSILoop:
-    def __init__(self, cfg: RSIConfig, push: bool | None = None):
+    def __init__(
+        self,
+        cfg: RSIConfig,
+        push: bool | None = None,
+        *,
+        resume: bool = False,
+    ):
         self.cfg = cfg
         self.push = cfg.hub.push if push is None else push
+        self.resume = resume
         self.run_dir = Path(cfg.workdir) / cfg.run_name
         self.rng = random.Random(cfg.seed)
         self.history: list[dict[str, Any]] = []
         self.current_model = cfg.base_model
         self.best_quality: float | None = None
+        self.baseline_probe_refusal: float | None = None
         self.candidate_sft: list[dict[str, Any]] = []
         self.pairs: list[dict[str, Any]] = []
 
@@ -111,19 +200,40 @@ class RSILoop:
             prompt_field=cfg.data.prompt_field,
             reference_field=cfg.data.reference_field,
         )
+        self.test_tasks = (
+            load_tasks(
+                cfg.data.test,
+                split=cfg.data.test_split,
+                prompt_field=cfg.data.prompt_field,
+                reference_field=cfg.data.reference_field,
+            )
+            if cfg.data.test
+            else []
+        )
+        probes_split = cfg.data.probes_split or cfg.data.seed_split
         self.probes = (
             load_tasks(
                 cfg.data.probes,
-                split=cfg.data.seed_split,
+                split=probes_split,
                 prompt_field=cfg.data.prompt_field,
                 reference_field=cfg.data.reference_field,
             )
             if cfg.data.probes
             else []
         )
-        self.task_pool = exclude_eval_leakage(self.seed_tasks, self.eval_tasks)
+        self.held_out = [*self.eval_tasks, *self.test_tasks, *self.probes]
+        self.seed_pool = exclude_eval_leakage(
+            self.seed_tasks,
+            self.held_out,
+            threshold=cfg.data.leakage_threshold,
+        )
+        if not self.seed_pool:
+            raise RuntimeError(
+                "All seed tasks were removed by eval/probe leakage filtering"
+            )
+        self.task_pool = list(self.seed_pool)
         self.reference_sft = (
-            build_reference_sft(self.task_pool, cfg.chat.system_prompt)
+            build_reference_sft(self.seed_pool, cfg.chat.system_prompt)
             if cfg.data.include_references
             else []
         )
@@ -134,16 +244,24 @@ class RSILoop:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         if self.cfg.data.general and not Path(self.cfg.data.general).exists():
             raise FileNotFoundError(f"general data not found: {self.cfg.data.general}")
-        # Import Unsloth before baseline eval imports transformers so Unsloth's
-        # pre-transformers import hooks run on CUDA.
         if self.cfg.train.backend in {"auto", "unsloth"}:
             unsloth_available()
         eval_judge_name = self.cfg.judge.eval_model or self.cfg.judge.model
         if self.cfg.train.keep_best and eval_judge_name in {"", "same"}:
             log.warning(
                 "train.keep_best is enabled with a moving eval judge (judge.model=%r); "
-                "set judge.eval_model='base' or judge.model='base' for comparable rollback metrics",
+                "set judge.eval_model='base' for comparable rollback metrics",
                 eval_judge_name,
+            )
+        if self.cfg.train.resume_from == "current" and self.cfg.train.cumulative:
+            log.warning(
+                "train.resume_from='current' with cumulative=True re-exposes early data "
+                "repeatedly across iterations; consider resume_from='base' or cumulative=False"
+            )
+        if self.cfg.train.resume_from == "base" and not self.cfg.train.cumulative:
+            log.warning(
+                "train.resume_from='base' with cumulative=False discards prior weights and "
+                "prior iteration data every round"
             )
         save_config(self.cfg, self.run_dir / "config.yaml")
         _write_json(
@@ -152,13 +270,92 @@ class RSILoop:
                 "run_name": self.cfg.run_name,
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "config_hash": config_hash(self.cfg),
+                "git": _git_provenance(),
                 "versions": _versions(),
+                "data_hashes": {
+                    "seed": _file_sha256(self.cfg.data.seed),
+                    "eval": _file_sha256(self.cfg.data.eval),
+                    "test": _file_sha256(self.cfg.data.test),
+                    "probes": _file_sha256(self.cfg.data.probes),
+                    "general": _file_sha256(self.cfg.data.general),
+                },
                 "config": config_dict(self.cfg),
-                "seed_tasks": len(self.seed_tasks),
+                "seed_tasks_raw": len(self.seed_tasks),
+                "seed_tasks": len(self.seed_pool),
                 "eval_tasks": len(self.eval_tasks),
+                "test_tasks": len(self.test_tasks),
                 "probes": len(self.probes),
             },
         )
+
+    def _restore_from_disk(self) -> int:
+        """Resume state from an existing summary.json; returns last completed iteration."""
+        summary_path = self.run_dir / "summary.json"
+        if not summary_path.exists():
+            return -1
+        loaded = json.loads(summary_path.read_text())
+        if not isinstance(loaded, list) or not loaded:
+            return -1
+        self.history = loaded
+        last_iter = -1
+        latest_kept_iter = 0
+        for entry in loaded:
+            it = int(entry.get("iteration", -1))
+            last_iter = max(last_iter, it)
+            if it == 0:
+                self.baseline_probe_refusal = (entry.get("probes") or {}).get(
+                    "refusal_rate"
+                )
+            if entry.get("kept"):
+                model = entry.get("model")
+                if model:
+                    self.current_model = str(model)
+                q = entry.get("quality")
+                if q is not None and (
+                    self.best_quality is None or float(q) > self.best_quality
+                ):
+                    self.best_quality = float(q)
+                latest_kept_iter = max(latest_kept_iter, it)
+
+        # Rebuild candidate_sft, pairs, and task_pool from kept iterations on disk.
+        for entry in loaded:
+            it = int(entry.get("iteration", 0))
+            if it <= 0 or not entry.get("kept"):
+                continue
+            idir = self.run_dir / f"iteration_{it:02d}"
+            tasks_file = idir / "tasks.jsonl"
+            if tasks_file.exists():
+                extra = [
+                    t
+                    for t in read_jsonl(tasks_file)
+                    if t.get("source") == "model-proposal"
+                ]
+                self.task_pool = dedupe_tasks(
+                    [*self.task_pool, *extra],
+                    threshold=self.cfg.propose.similarity_threshold,
+                    against=self.held_out,
+                )
+            sft_file = idir / "sft.jsonl"
+            if sft_file.exists():
+                self_only = [
+                    r for r in read_jsonl(sft_file) if r.get("source") == "self"
+                ]
+                self.candidate_sft = update_sft_buffer(
+                    self.candidate_sft, self_only, top_k=self.cfg.select.top_k
+                )
+            if it == latest_kept_iter and self.cfg.train.preference.enabled:
+                dpo_file = idir / "dpo.jsonl"
+                if dpo_file.exists():
+                    self.pairs = read_jsonl(dpo_file)
+
+        log.info(
+            "resumed %s at iteration %d (current_model=%s, best_quality=%s)",
+            self.run_dir,
+            last_iter,
+            self.current_model,
+            self.best_quality,
+        )
+        return last_iter
 
     def _write_summary(self) -> None:
         _write_json(self.run_dir / "summary.json", self.history)
@@ -169,30 +366,45 @@ class RSILoop:
     def _judge_for(
         self, engine: Any, *, for_eval: bool = False
     ) -> tuple[Judge, Any | None]:
-        model = (
-            self.cfg.judge.eval_model or self.cfg.judge.model
-            if for_eval
-            else self.cfg.judge.model
-        )
-        if model in {"", "same"}:
-            return Judge(engine, self.cfg.judge), None
-        target = self.cfg.base_model if model == "base" else model
-        if target == getattr(engine, "model_name", None):
-            return Judge(engine, self.cfg.judge), None
-        extra = make_engine(self.cfg, target)
-        return Judge(extra, self.cfg.judge), extra
+        return judge_for(self.cfg, engine, for_eval=for_eval)
 
     def _select_tasks(self, fresh: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Stratified task selection preserving a grounded seed floor every iteration."""
         limit = self.cfg.tasks_per_iteration
         selected: list[dict[str, Any]] = []
         seen: set[str] = set()
+
+        # 1. Guarantee minimum share of verified seed tasks (preferring checked seeds).
+        seed_quota = min(
+            len(self.seed_pool),
+            math.ceil(limit * float(self.cfg.select.min_seed_ratio)),
+        )
+        if seed_quota > 0:
+            checked_seeds = [t for t in self.seed_pool if t.get("checks")]
+            unchecked_seeds = [t for t in self.seed_pool if not t.get("checks")]
+            picked_seeds: list[dict[str, Any]] = []
+            if checked_seeds:
+                n_chk = min(len(checked_seeds), seed_quota)
+                picked_seeds.extend(self.rng.sample(checked_seeds, n_chk))
+            rem = seed_quota - len(picked_seeds)
+            if rem > 0 and unchecked_seeds:
+                picked_seeds.extend(
+                    self.rng.sample(unchecked_seeds, min(rem, len(unchecked_seeds)))
+                )
+            for task in picked_seeds:
+                selected.append(task)
+                seen.add(task["id"])
+
+        # 2. Fill remaining slots with fresh proposed tasks.
         for task in fresh:
+            if len(selected) >= limit:
+                return selected
             if task["id"] in seen:
                 continue
             selected.append(task)
             seen.add(task["id"])
-            if len(selected) >= limit:
-                return selected
+
+        # 3. Top up from remaining pool (seeds + earlier proposals).
         remaining = limit - len(selected)
         pool = [task for task in self.task_pool if task["id"] not in seen]
         if remaining > 0 and pool:
@@ -204,6 +416,9 @@ class RSILoop:
         engine: Any,
         tasks: list[dict[str, Any]],
         iteration: int,
+        *,
+        model_label: str | None = None,
+        seed_offset: int = 0,
     ) -> list[dict[str, Any]]:
         samples = self.cfg.generate.num_samples
         batch: list[list[dict[str, str]]] = []
@@ -213,7 +428,7 @@ class RSILoop:
                 batch.append([{"role": "user", "content": task["prompt"]}])
                 index.append((task, sample_idx))
         started = time.time()
-        _seed_backends(self.cfg.seed + iteration)
+        _seed_backends(self.cfg.seed + iteration * 100 + seed_offset)
         responses = engine.generate_messages(
             batch,
             max_new_tokens=self.cfg.generate.max_new_tokens,
@@ -221,6 +436,7 @@ class RSILoop:
             top_p=self.cfg.generate.top_p,
         )
         rows: list[dict[str, Any]] = []
+        label = model_label or self.current_model
         for (task, sample_idx), response in zip(index, responses):
             rows.append(
                 {
@@ -231,10 +447,11 @@ class RSILoop:
                     "reference": task.get("reference"),
                     "checks": task.get("checks"),
                     "bucket": task.get("bucket", "unspecified"),
+                    "source": task.get("source", "seed"),
                     "response": response,
                     "sample_idx": sample_idx,
                     "iteration": iteration,
-                    "model": self.current_model,
+                    "model": label,
                     "refusal": is_refusal(response),
                     "hedge": is_hedged(response),
                 }
@@ -264,20 +481,212 @@ class RSILoop:
                     "prompt": row.get("prompt"),
                     "response": row.get("response"),
                     "reference": row.get("reference"),
-                    # Keep the judge independent of check.passed; combine_scores
-                    # blends grounded results without double-counting.
-                    "grounded": None,
                 }
             )
         results = judge.score_batch(items)
+        bonus = float(self.cfg.select.grounded_bonus)
         for row, check, result in zip(candidates, checks, results):
-            score = combine_scores(result.weighted, check.passed)
-            if result.refused and score is not None:
+            score = combine_scores(result.weighted, check.passed, grounded_bonus=bonus)
+            refused = bool(result.refused) or bool(row.get("refusal"))
+            if refused and score is not None:
                 score = min(score, 4.0)
+            row["refusal"] = refused
             row["judge"] = result.to_dict()
             row["grounded"] = {"passed": check.passed, "detail": check.detail}
             row["score"] = score
         return candidates
+
+    def _eval_and_probe(
+        self,
+        model_name: str,
+        eval_tasks: list[dict[str, Any]],
+        probes: list[dict[str, Any]],
+        *,
+        seed: int,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+        """Run eval + probes sequentially when judge != model to halve peak VRAM."""
+        separate_judge = _effective_eval_judge_target(self.cfg, model_name)
+        _seed_backends(seed)
+        engine = make_engine(self.cfg, model_name)
+        if separate_judge is None:
+            judge = Judge(engine, self.cfg.judge)
+            try:
+                eval_metrics, eval_rows = evaluate_model(
+                    engine, judge, eval_tasks, self.cfg
+                )
+                probe_metrics: dict[str, Any] = {}
+                probe_rows: list[dict[str, Any]] = []
+                if probes:
+                    probe_metrics, probe_rows = probe_model(engine, probes, self.cfg)
+            finally:
+                engine.close()
+                gc.collect()
+            return eval_metrics, eval_rows, probe_metrics, probe_rows
+
+        # Generate all outputs first, free the candidate model, then load the eval judge.
+        try:
+            eval_responses = generate_eval_responses(engine, eval_tasks, self.cfg)
+            pass_k_metrics: dict[str, float | None] = {}
+            if self.cfg.data.eval_pass_k > 1:
+                pass_k_metrics = evaluate_pass_at_k(
+                    engine, eval_tasks, self.cfg, k=self.cfg.data.eval_pass_k
+                )
+            probe_metrics = {}
+            probe_rows = []
+            if probes:
+                probe_metrics, probe_rows = probe_model(engine, probes, self.cfg)
+        finally:
+            engine.close()
+            gc.collect()
+
+        judge_engine = make_engine(self.cfg, separate_judge)
+        try:
+            judge = Judge(judge_engine, self.cfg.judge)
+            eval_metrics, eval_rows = score_eval_responses(
+                eval_tasks, eval_responses, judge, self.cfg
+            )
+            if pass_k_metrics:
+                eval_metrics["pass_at_k"] = pass_k_metrics
+        finally:
+            judge_engine.close()
+            gc.collect()
+        return eval_metrics, eval_rows, probe_metrics, probe_rows
+
+    def _assemble_sft(
+        self,
+        next_candidate_sft: list[dict[str, Any]],
+        iteration: int,
+    ) -> list[dict[str, Any]]:
+        self_rows = dedupe_sft_rows(next_candidate_sft)
+        self_rows.sort(
+            key=lambda r: (
+                float(r.get("score") or 0.0),
+                float(r.get("judge_score") or -1.0),
+                int(r.get("iteration") or 0),
+            ),
+            reverse=True,
+        )
+        ref_rows = (
+            dedupe_sft_rows(list(self.reference_sft))
+            if self.cfg.data.include_references
+            else []
+        )
+        cap = self.cfg.select.max_samples
+        if self_rows and ref_rows:
+            # Cap seed reference replay share so large seed sets never starve self-generated rows.
+            ratio_cap = float(self.cfg.data.max_reference_ratio)
+            ref_budget = (
+                min(len(ref_rows), max(1, int(cap * ratio_cap)))
+                if ratio_cap > 0
+                else 0
+            )
+            picked_refs = (
+                self.rng.sample(ref_rows, ref_budget)
+                if ref_budget < len(ref_rows)
+                else list(ref_rows)
+            )
+            self_budget = max(0, cap - len(picked_refs))
+            picked_self = self_rows[:self_budget]
+            combined = dedupe_sft_rows([*picked_refs, *picked_self])
+        elif self_rows:
+            combined = self_rows[:cap]
+        elif ref_rows:
+            combined = (
+                self.rng.sample(ref_rows, cap) if len(ref_rows) > cap else list(ref_rows)
+            )
+        else:
+            combined = []
+
+        return mix_general(
+            combined,
+            self.cfg.data.general,
+            self.cfg.data.general_ratio,
+            seed=self.cfg.seed + iteration,
+            system_prompt=self.cfg.chat.system_prompt,
+            max_total=cap,
+            against_eval=self.held_out,
+            leakage_threshold=self.cfg.data.leakage_threshold,
+        )
+
+    def _collect_on_policy_pairs(
+        self,
+        sft_model: Path,
+        tasks: list[dict[str, Any]],
+        iteration: int,
+    ) -> list[dict[str, Any]]:
+        """Sample fresh rollouts from pi_SFT for on-policy DPO preference pairs."""
+        limit = max(1, int(self.cfg.train.preference.on_policy_tasks))
+        subset = self.rng.sample(tasks, min(limit, len(tasks))) if tasks else []
+        if not subset:
+            return []
+        engine = make_engine(self.cfg, str(sft_model))
+        judge, judge_engine = self._judge_for(engine, for_eval=False)
+        try:
+            cands = self._generate(
+                engine,
+                subset,
+                iteration,
+                model_label=str(sft_model),
+                seed_offset=50,
+            )
+            judged = self._judge_candidates(judge, cands)
+            pairs = build_preference_pairs(
+                judged,
+                min_gap=self.cfg.select.min_preference_gap,
+                max_pairs=self.cfg.select.max_preference_pairs,
+                judge=judge,
+                pairwise_verify=self.cfg.select.pairwise_verify,
+                system_prompt=self.cfg.chat.system_prompt,
+                min_chosen_score=self.cfg.select.min_score,
+            )
+            return dedupe_preference_pairs(pairs)
+        finally:
+            if judge_engine is not None:
+                judge_engine.close()
+            engine.close()
+            gc.collect()
+
+    def _check_rollback(
+        self,
+        quality: float | None,
+        eval_metrics: dict[str, Any],
+        probe_metrics: dict[str, Any],
+    ) -> tuple[bool, str | None]:
+        """Evaluate keep_best quality + collapse/judge-health/probe guardrails."""
+        if not self.cfg.train.keep_best:
+            return True, None
+        if quality is None and self.best_quality is not None:
+            return False, "quality_none"
+        if (
+            quality is not None
+            and self.best_quality is not None
+            and quality < self.best_quality - self.cfg.train.regression_tolerance
+        ):
+            return False, "quality_regression"
+        judge_info = eval_metrics.get("judge") or {}
+        parse_rate = judge_info.get("parse_rate")
+        if (
+            parse_rate is not None
+            and float(parse_rate) < float(self.cfg.train.min_judge_parse_rate)
+        ):
+            return False, f"judge_parse_collapse ({parse_rate:.2f})"
+        d2 = eval_metrics.get("distinct_2")
+        if d2 is not None and float(d2) < float(self.cfg.train.min_distinct_2):
+            return False, f"diversity_collapse (distinct_2={d2:.3f})"
+        max_probe_inc = self.cfg.train.max_probe_refusal_increase
+        probe_ref = probe_metrics.get("refusal_rate")
+        if (
+            max_probe_inc is not None
+            and probe_ref is not None
+            and self.baseline_probe_refusal is not None
+            and float(probe_ref) - float(self.baseline_probe_refusal)
+            > float(max_probe_inc)
+        ):
+            return (
+                False,
+                f"probe_refusal_regression ({probe_ref:.3f} vs {self.baseline_probe_refusal:.3f})",
+            )
+        return True, None
 
     # --------------------------------------------------------------- execution
 
@@ -285,25 +694,19 @@ class RSILoop:
         iter_dir = self.run_dir / "iteration_00"
         iter_dir.mkdir(parents=True, exist_ok=True)
         started = time.time()
-        engine = make_engine(self.cfg)
-        judge, judge_engine = self._judge_for(engine, for_eval=True)
-        try:
-            eval_metrics, eval_rows = evaluate_model(
-                engine, judge, self.eval_tasks, self.cfg
-            )
-            write_jsonl(iter_dir / "eval_rows.jsonl", eval_rows)
-            probe_metrics: dict[str, Any] = {}
-            if self.probes:
-                probe_metrics, probe_rows = probe_model(engine, self.probes, self.cfg)
-                write_jsonl(iter_dir / "probe_rows.jsonl", probe_rows)
-        finally:
-            if judge_engine is not None:
-                judge_engine.close()
-            engine.close()
-            gc.collect()
+        eval_metrics, eval_rows, probe_metrics, probe_rows = self._eval_and_probe(
+            self.cfg.base_model,
+            self.eval_tasks,
+            self.probes,
+            seed=self.cfg.seed,
+        )
+        write_jsonl(iter_dir / "eval_rows.jsonl", eval_rows)
+        if probe_rows:
+            write_jsonl(iter_dir / "probe_rows.jsonl", probe_rows)
 
         quality = quality_from_metrics(eval_metrics)
-        entry = {
+        self.baseline_probe_refusal = probe_metrics.get("refusal_rate")
+        entry: dict[str, Any] = {
             "iteration": 0,
             "kind": "baseline",
             "model": self.cfg.base_model,
@@ -319,11 +722,14 @@ class RSILoop:
         self.best_quality = quality
         self._write_summary()
         log.info(
-            "baseline: quality=%s grounded=%s judge=%s refusal=%s",
+            "baseline: quality=%s grounded=%s judge=%s auc=%s distinct_2=%s refusal=%s probe_refusal=%s",
             quality,
             eval_metrics.get("grounded", {}).get("pass_rate"),
             eval_metrics.get("judge", {}).get("mean"),
+            (eval_metrics.get("judge_calibration") or {}).get("auc"),
+            eval_metrics.get("distinct_2"),
             eval_metrics.get("refusal_rate"),
+            probe_metrics.get("refusal_rate"),
         )
         if self.push:
             try:
@@ -344,9 +750,22 @@ class RSILoop:
                 _write_json(metrics_path, entry)
                 self._write_summary()
 
+    def _clean_stale_iter_files(self, iter_dir: Path) -> None:
+        for rel in (
+            "dpo.jsonl",
+            "probe_rows.jsonl",
+            "hub.json",
+            "train/sft/training_meta.json",
+            "train/preference/preference_meta.json",
+        ):
+            p = iter_dir / rel
+            if p.exists():
+                p.unlink()
+
     def _iteration(self, iteration: int) -> None:
         iter_dir = self.run_dir / f"iteration_{iteration:02d}"
         iter_dir.mkdir(parents=True, exist_ok=True)
+        self._clean_stale_iter_files(iter_dir)
         started = time.time()
         log.info(
             "=== iteration %d: generating from %s ===", iteration, self.current_model
@@ -355,9 +774,11 @@ class RSILoop:
         engine = make_engine(self.cfg, self.current_model)
         judge, judge_engine = self._judge_for(engine, for_eval=False)
         next_task_pool = list(self.task_pool)
+        off_policy_pairs: list[dict[str, Any]] = []
         try:
             fresh_tasks: list[dict[str, Any]] = []
             if self.cfg.propose.enabled:
+                _seed_backends(self.cfg.seed + iteration * 100 + 1)
                 fresh_tasks = propose_tasks(
                     engine,
                     judge,
@@ -365,18 +786,19 @@ class RSILoop:
                     self.task_pool,
                     iteration,
                     self.rng,
-                    against_eval=self.eval_tasks,
+                    against_eval=self.held_out,
+                )
+                fresh_tasks = exclude_eval_leakage(
+                    fresh_tasks,
+                    self.held_out,
+                    threshold=self.cfg.data.leakage_threshold,
                 )
                 fresh_tasks = dedupe_tasks(
                     fresh_tasks,
                     threshold=self.cfg.propose.similarity_threshold,
-                    against=[*self.task_pool, *self.eval_tasks],
+                    against=self.task_pool,
                 )
-                next_task_pool = dedupe_tasks(
-                    [*self.task_pool, *fresh_tasks],
-                    threshold=self.cfg.propose.similarity_threshold,
-                    against=self.eval_tasks,
-                )
+                next_task_pool = [*self.task_pool, *fresh_tasks]
             tasks = self._select_tasks(fresh_tasks)
             write_jsonl(iter_dir / "tasks.jsonl", tasks)
 
@@ -386,9 +808,11 @@ class RSILoop:
             judged = self._judge_candidates(judge, candidates)
             write_jsonl(iter_dir / "judged.jsonl", judged)
 
-            pairs: list[dict[str, Any]] = []
-            if self.cfg.train.preference.enabled:
-                pairs = build_preference_pairs(
+            if (
+                self.cfg.train.preference.enabled
+                and not self.cfg.train.preference.on_policy
+            ):
+                off_policy_pairs = build_preference_pairs(
                     judged,
                     min_gap=self.cfg.select.min_preference_gap,
                     max_pairs=self.cfg.select.max_preference_pairs,
@@ -422,6 +846,9 @@ class RSILoop:
             "refusal_rate": ratio(
                 sum(bool(row.get("refusal")) for row in judged), len(judged)
             ),
+            "hedge_rate": ratio(
+                sum(bool(row.get("hedge")) for row in judged), len(judged)
+            ),
             "judge_parse_failures": sum(
                 not (row.get("judge") or {}).get("parse_ok", False) for row in judged
             ),
@@ -434,50 +861,22 @@ class RSILoop:
             system_prompt=self.cfg.chat.system_prompt,
         )
         next_candidate_sft = (
-            [*self.candidate_sft, *new_sft] if self.cfg.train.cumulative else list(new_sft)
+            update_sft_buffer(
+                self.candidate_sft, new_sft, top_k=self.cfg.select.top_k
+            )
+            if self.cfg.train.cumulative
+            else list(new_sft)
         )
-        self_rows = dedupe_sft_rows(next_candidate_sft)
-        # Only replay verified seed references (never unverified model-proposed references).
-        ref_rows = (
-            dedupe_sft_rows(list(self.reference_sft))
-            if self.cfg.data.include_references
-            else []
-        )
-        cap = self.cfg.select.max_samples
-        if len(ref_rows) >= cap:
-            combined_sft = self.rng.sample(ref_rows, cap)
-        else:
-            remaining = cap - len(ref_rows)
-            if len(self_rows) > remaining:
-                self_rows = self.rng.sample(self_rows, remaining)
-            combined_sft = dedupe_sft_rows([*ref_rows, *self_rows])
-        combined_sft = mix_general(
-            combined_sft,
-            self.cfg.data.general,
-            self.cfg.data.general_ratio,
-            seed=self.cfg.seed + iteration,
-            system_prompt=self.cfg.chat.system_prompt,
-        )
+        combined_sft = self._assemble_sft(next_candidate_sft, iteration)
         write_jsonl(iter_dir / "sft.jsonl", combined_sft)
 
-        combined_pairs: list[dict[str, Any]] = []
-        if self.cfg.train.preference.enabled:
-            raw_pairs = (
-                [*self.pairs, *pairs] if self.cfg.train.cumulative else list(pairs)
-            )
-            combined_pairs = dedupe_preference_pairs(raw_pairs)
-            if len(combined_pairs) > self.cfg.select.max_preference_pairs:
-                combined_pairs = self.rng.sample(
-                    combined_pairs, self.cfg.select.max_preference_pairs
-                )
-            write_jsonl(iter_dir / "dpo.jsonl", combined_pairs)
-
         log.info(
-            "self-rating: mean=%s grounded=%s refusal=%.3f; selected %d SFT rows",
+            "self-rating: mean=%s grounded=%s refusal=%.3f; selected %d SFT rows (%d total)",
             self_rating["mean_score"],
             self_rating["grounded"]["pass_rate"],
             self_rating["refusal_rate"] or 0.0,
             len(new_sft),
+            len(combined_sft),
         )
 
         if not combined_sft:
@@ -497,7 +896,7 @@ class RSILoop:
                 "training": {},
                 "preference": {},
                 "sft_rows": 0,
-                "preference_pairs": len(combined_pairs),
+                "preference_pairs": 0,
                 "quality": None,
                 "kept": False,
                 "skipped_reason": "no_sft_rows",
@@ -508,55 +907,68 @@ class RSILoop:
             self._write_summary()
             return
 
+        # Offset training seed per iteration so multi-iteration shuffling varies reproducibly.
+        iter_cfg = copy.deepcopy(self.cfg)
+        iter_cfg.train.seed = self.cfg.train.seed + iteration
+
         base_for_train = (
             self.cfg.base_model
             if self.cfg.train.resume_from == "base"
             else self.current_model
         )
         sft_model = train_sft(
-            self.cfg,
+            iter_cfg,
             combined_sft,
             iter_dir / "train" / "sft",
             base_model=base_for_train,
         )
-        final_model = sft_model
-        if self.cfg.train.preference.enabled and combined_pairs:
-            final_model = train_preference(
-                self.cfg,
-                combined_pairs,
-                sft_model,
-                iter_dir / "train" / "preference",
-            )
 
-        engine = make_engine(self.cfg, str(final_model))
-        judge, judge_engine = self._judge_for(engine, for_eval=True)
-        try:
-            eval_metrics, eval_rows = evaluate_model(
-                engine, judge, self.eval_tasks, self.cfg
-            )
-            write_jsonl(iter_dir / "eval_rows.jsonl", eval_rows)
-            probe_metrics: dict[str, Any] = {}
-            if self.probes:
-                probe_metrics, probe_rows = probe_model(engine, self.probes, self.cfg)
-                write_jsonl(iter_dir / "probe_rows.jsonl", probe_rows)
-        finally:
-            if judge_engine is not None:
-                judge_engine.close()
-            engine.close()
-            gc.collect()
+        combined_pairs: list[dict[str, Any]] = []
+        final_model = sft_model
+        if self.cfg.train.preference.enabled:
+            if self.cfg.train.preference.on_policy:
+                combined_pairs = self._collect_on_policy_pairs(
+                    sft_model, tasks, iteration
+                )
+            else:
+                raw_pairs = (
+                    [*self.pairs, *off_policy_pairs]
+                    if self.cfg.train.cumulative
+                    else list(off_policy_pairs)
+                )
+                combined_pairs = dedupe_preference_pairs(raw_pairs)
+                if len(combined_pairs) > self.cfg.select.max_preference_pairs:
+                    combined_pairs = combined_pairs[
+                        : self.cfg.select.max_preference_pairs
+                    ]
+            write_jsonl(iter_dir / "dpo.jsonl", combined_pairs)
+            if combined_pairs:
+                final_model = train_preference(
+                    iter_cfg,
+                    combined_pairs,
+                    sft_model,
+                    iter_dir / "train" / "preference",
+                )
+
+        eval_metrics, eval_rows, probe_metrics, probe_rows = self._eval_and_probe(
+            str(final_model),
+            self.eval_tasks,
+            self.probes,
+            seed=self.cfg.seed + iteration * 100 + 99,
+        )
+        write_jsonl(iter_dir / "eval_rows.jsonl", eval_rows)
+        if probe_rows:
+            write_jsonl(iter_dir / "probe_rows.jsonl", probe_rows)
 
         quality = quality_from_metrics(eval_metrics)
-        kept = True
-        if (
-            self.cfg.train.keep_best
-            and quality is not None
-            and self.best_quality is not None
-            and quality < self.best_quality - self.cfg.train.regression_tolerance
-        ):
-            kept = False
+        kept, rollback_reason = self._check_rollback(
+            quality, eval_metrics, probe_metrics
+        )
+        if not kept:
             log.warning(
-                "iteration %d regressed (%.4f < %.4f); keeping %s and rolling back iteration data",
+                "iteration %d rolled back (%s: quality=%s vs best=%s); keeping %s",
                 iteration,
+                rollback_reason,
                 quality,
                 self.best_quality,
                 self.current_model,
@@ -565,7 +977,7 @@ class RSILoop:
             self.current_model = str(final_model)
             self.task_pool = next_task_pool
             self.candidate_sft = next_candidate_sft
-            if self.cfg.train.preference.enabled:
+            if self.cfg.train.preference.enabled and not self.cfg.train.preference.on_policy:
                 self.pairs = combined_pairs
             if quality is not None and (
                 self.best_quality is None or quality > self.best_quality
@@ -595,6 +1007,7 @@ class RSILoop:
             "preference_pairs": len(combined_pairs),
             "quality": quality,
             "kept": kept,
+            "rollback_reason": rollback_reason,
             "seconds": round(time.time() - started, 1),
         }
         metrics_path = iter_dir / "metrics.json"
@@ -602,10 +1015,12 @@ class RSILoop:
         self.history.append(entry)
         self._write_summary()
         log.info(
-            "iteration %d done: quality=%s (best %s), kept=%s, %.1fs",
+            "iteration %d done: quality=%s (best %s), distinct_2=%s, auc=%s, kept=%s, %.1fs",
             iteration,
             quality,
             self.best_quality,
+            eval_metrics.get("distinct_2"),
+            (eval_metrics.get("judge_calibration") or {}).get("auc"),
             kept,
             time.time() - started,
         )
@@ -629,12 +1044,43 @@ class RSILoop:
                 _write_json(metrics_path, entry)
                 self._write_summary()
 
+    def _run_locked_test(self) -> None:
+        if not self.test_tasks:
+            return
+        log.info("evaluating final model %s on locked test set (%d tasks)", self.current_model, len(self.test_tasks))
+        test_metrics, test_rows, _, _ = self._eval_and_probe(
+            self.current_model,
+            self.test_tasks,
+            [],
+            seed=self.cfg.seed + 9999,
+        )
+        _write_json(
+            self.run_dir / "locked_test.json",
+            {
+                "model": self.current_model,
+                "eval": test_metrics,
+                "quality": quality_from_metrics(test_metrics),
+            },
+        )
+        write_jsonl(self.run_dir / "locked_test_rows.jsonl", test_rows)
+
     def run(self, iterations: int | None = None) -> Path:
+        if iterations is not None:
+            self.cfg.iterations = iterations
         self._prepare()
-        self._baseline()
-        total = self.cfg.iterations if iterations is None else iterations
-        for iteration in range(1, total + 1):
+        start_iter = 1
+        if self.resume:
+            last_done = self._restore_from_disk()
+            if last_done < 0:
+                self._baseline()
+            else:
+                start_iter = last_done + 1
+        else:
+            self._baseline()
+        total = self.cfg.iterations
+        for iteration in range(start_iter, total + 1):
             self._iteration(iteration)
+        self._run_locked_test()
         self._write_summary()
         log.info("run complete: %s", self.run_dir)
         return self.run_dir
@@ -645,5 +1091,6 @@ def run_loop(
     *,
     iterations: int | None = None,
     push: bool | None = None,
+    resume: bool = False,
 ) -> Path:
-    return RSILoop(cfg, push=push).run(iterations=iterations)
+    return RSILoop(cfg, push=push, resume=resume).run(iterations=iterations)

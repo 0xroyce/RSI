@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import logging
 import random
@@ -9,11 +10,25 @@ from typing import Any
 
 from .checks import grade_task
 from .config import RSIConfig
-from .data import dedupe_tasks
+from .data import dedupe_tasks, exclude_eval_leakage
 from .judge import Judge
 from .prompts import parse_json_lines, task_proposal_messages
+from .scoring import combine_scores
 
 log = logging.getLogger(__name__)
+
+_TRIVIAL_REGEXES = frozenset({".*", ".+", "^.*$", "^.+$", r"\s*", r".*?"})
+
+
+def _valid_python_test(test: str) -> bool:
+    try:
+        tree = ast.parse(test, mode="exec")
+    except SyntaxError:
+        return False
+    if not tree.body:
+        return False
+    # Reject no-op tests like `pass` or `...`; require at least one assertion.
+    return any(isinstance(node, ast.Assert) for node in ast.walk(tree))
 
 
 def _clean_checks(value: Any) -> dict[str, Any] | None:
@@ -25,15 +40,23 @@ def _clean_checks(value: Any) -> dict[str, Any] | None:
         and isinstance(value.get("test"), str)
         and value["test"].strip()
     ):
-        return {"type": "python", "test": value["test"].strip()}
+        test = value["test"].strip()
+        if not _valid_python_test(test):
+            return None
+        return {"type": "python", "test": test}
     if kind == "exact" and value.get("answer") is not None:
-        return {"type": "exact", "answer": str(value["answer"])}
+        answer = str(value["answer"]).strip()
+        if not answer:
+            return None
+        return {"type": "exact", "answer": answer}
     if (
         kind == "regex"
         and isinstance(value.get("pattern"), str)
         and value["pattern"].strip()
     ):
         pattern = value["pattern"].strip()
+        if pattern in _TRIVIAL_REGEXES:
+            return None
         try:
             re.compile(pattern)
         except re.error:
@@ -43,18 +66,21 @@ def _clean_checks(value: Any) -> dict[str, Any] | None:
 
 
 def _verify_proposal(task: dict[str, Any]) -> dict[str, Any]:
-    """Ensure model-proposed checks and references are self-consistent."""
+    """Validate proposed checks and strip unverified model references."""
     checks = task.get("checks")
     reference = task.get("reference")
     if checks and reference:
         verdict = grade_task(task, reference)
         if verdict.passed is not True:
             task["checks"] = None
-            task["reference"] = None
             task["meta"]["proposal_check_rejected"] = verdict.detail
-    elif not checks and reference:
-        # Do not pass unverified model-hallucinated references to the judge as authoritative.
-        task["reference"] = None
+        else:
+            task["meta"]["proposed_reference"] = reference
+    elif reference:
+        task["meta"]["proposed_reference"] = reference
+    # Never feed model-proposed references to the judge as "authoritative"
+    # references (a model can invent a wrong reference consistent with a wrong check).
+    task["reference"] = None
     return task
 
 
@@ -90,30 +116,74 @@ def _difficulty_scores(
     for task in tasks:
         for _ in range(samples):
             batch.append([{"role": "user", "content": task["prompt"]}])
+    temp = cfg.generate.temperature if cfg.generate.temperature > 0 else 0.7
     responses = engine.generate_messages(
         batch,
         max_new_tokens=cfg.generate.max_new_tokens,
-        temperature=max(0.7, cfg.generate.temperature),
+        temperature=temp,
         top_p=cfg.generate.top_p,
     )
     items = []
+    checks = []
     for index, response in enumerate(responses):
         task = tasks[index // samples]
+        check = grade_task(task, response)
+        checks.append(check)
         items.append(
             {
                 "prompt": task["prompt"],
                 "response": response,
-                "reference": task.get("reference"),
-                "grounded": None,
+                "reference": None,
             }
         )
     results = judge.score_batch(items)
     scores: list[float | None] = []
-    for task_idx in range(len(tasks)):
-        chunk = results[task_idx * samples : (task_idx + 1) * samples]
-        valid = [r.weighted for r in chunk if r.weighted is not None]
+    bonus = float(getattr(cfg.select, "grounded_bonus", 2.0))
+    for task_idx, task in enumerate(tasks):
+        start = task_idx * samples
+        end = start + samples
+        chunk_results = results[start:end]
+        chunk_checks = checks[start:end]
+        valid: list[float] = []
+        grounded_outcomes: list[bool] = []
+        for res, chk in zip(chunk_results, chunk_checks):
+            if chk.passed is not None:
+                grounded_outcomes.append(bool(chk.passed))
+            if res.weighted is not None:
+                combined = combine_scores(res.weighted, chk.passed, grounded_bonus=bonus)
+                if combined is not None:
+                    valid.append(combined)
+            elif chk.passed is not None:
+                valid.append(10.0 if chk.passed else 0.0)
+        if grounded_outcomes:
+            task.setdefault("meta", {})["difficulty_pass_rate"] = round(
+                sum(grounded_outcomes) / len(grounded_outcomes), 3
+            )
         scores.append(sum(valid) / len(valid) if valid else None)
     return scores
+
+
+def _sample_proposal_examples(
+    existing: list[dict[str, Any]], rng: random.Random, k: int = 8
+) -> list[dict[str, Any]]:
+    """Prefer grounded/seed examples so few-shot proposals stay structured and checkable."""
+    if not existing:
+        return []
+    checked = [t for t in existing if t.get("checks")]
+    unchecked = [t for t in existing if not t.get("checks")]
+    picked: list[dict[str, Any]] = []
+    if checked:
+        n_checked = min(len(checked), max(1, (k * 3) // 4))
+        picked.extend(rng.sample(checked, n_checked))
+    rem = k - len(picked)
+    if rem > 0 and unchecked:
+        picked.extend(rng.sample(unchecked, min(rem, len(unchecked))))
+    rem = k - len(picked)
+    if rem > 0:
+        leftover = [t for t in checked if t not in picked]
+        if leftover:
+            picked.extend(rng.sample(leftover, min(rem, len(leftover))))
+    return picked
 
 
 def propose_tasks(
@@ -126,28 +196,44 @@ def propose_tasks(
     *,
     against_eval: Iterable[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    examples = rng.sample(existing, min(8, len(existing))) if existing else []
-    messages = task_proposal_messages(
-        domain=cfg.propose.domain,
-        n=cfg.propose.num_tasks,
-        examples=examples,
-    )
-    raw = engine.generate_messages(
-        [messages],
-        max_new_tokens=cfg.propose.max_new_tokens,
-        temperature=cfg.propose.temperature,
-        top_p=cfg.propose.top_p,
-    )[0]
-    parsed = parse_json_lines(raw)
+    target = max(1, int(cfg.propose.num_tasks))
+    chunk_size = 12
+    parsed: list[dict[str, Any]] = []
+    remaining = target
+    while remaining > 0:
+        ask = min(chunk_size, remaining)
+        examples = _sample_proposal_examples(existing, rng, k=8)
+        messages = task_proposal_messages(
+            domain=cfg.propose.domain,
+            n=ask,
+            examples=examples,
+        )
+        raw = engine.generate_messages(
+            [messages],
+            max_new_tokens=cfg.propose.max_new_tokens,
+            temperature=cfg.propose.temperature,
+            top_p=cfg.propose.top_p,
+        )[0]
+        batch_parsed = parse_json_lines(raw)
+        parsed.extend(batch_parsed)
+        remaining -= ask
+        if not batch_parsed:
+            break
+
     candidates = [
         _verify_proposal(task)
         for task in (_from_model(item, iteration) for item in parsed)
         if task
     ]
+    # Apply stricter leakage threshold against eval/probes, and similarity_threshold against pool.
+    eval_list = list(against_eval)
+    if eval_list:
+        leak_thresh = float(getattr(cfg.data, "leakage_threshold", 0.70))
+        candidates = exclude_eval_leakage(candidates, eval_list, threshold=leak_thresh)
     candidates = dedupe_tasks(
         candidates,
         threshold=cfg.propose.similarity_threshold,
-        against=[*existing, *against_eval],
+        against=existing,
     )
     log.info("proposed %d parsed, %d unique new tasks", len(parsed), len(candidates))
     if not candidates:
@@ -168,4 +254,4 @@ def propose_tasks(
             )
             return []
         candidates = filtered
-    return candidates[: cfg.propose.num_tasks]
+    return candidates[:target]

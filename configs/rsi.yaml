@@ -26,9 +26,10 @@ generate:
   trust_remote_code: false
 
 judge:
-  # same = the current model rates itself; base = pin the original checkpoint;
-  # or set an HF id/path for a separate judge. "base" is the comparable choice.
+  # same = current model rates rollouts; eval_model: base pins held-out eval & rollback.
   model: same
+  eval_model: base
+  eval_show_reference: false
   temperature: 0.0
   max_new_tokens: 512
   max_input_tokens: 4096
@@ -83,15 +84,20 @@ train:
   load_in_4bit: false
   max_seq_length: 4096
   # r=64 with use_rslora is the "override the prior" setting; r=32 is cheaper.
+  # With rsLoRA, effective scaling is alpha / sqrt(r) (16 / sqrt(32) ≈ 2.83).
   r: 32
-  alpha: 32
+  alpha: 16
   dropout: 0.0
   use_rslora: true
+  # Qwen3.5 combines full attention (q/k/v/o) with Gated DeltaNet (in_proj_qkv/in_proj_z/out_proj).
   target_modules:
     - q_proj
     - k_proj
     - v_proj
     - o_proj
+    - in_proj_qkv
+    - in_proj_z
+    - out_proj
     - gate_proj
     - up_proj
     - down_proj
@@ -99,7 +105,8 @@ train:
   lr: 0.0002
   batch_size: 1
   grad_accum: 8
-  warmup_steps: 10
+  warmup_steps: 0
+  warmup_ratio: 0.05
   weight_decay: 0.01
   seed: 3407
   packing: false

@@ -55,7 +55,6 @@ def _parse_value(raw: str) -> str:
                 inner = value[1:idx]
                 return _unescape_double_quoted(inner) if quote == '"' else inner
         return value[1:]
-    # Unquoted: strip trailing inline comment preceded by whitespace.
     for idx, ch in enumerate(value):
         if ch == "#" and idx > 0 and value[idx - 1].isspace():
             return value[:idx].rstrip()
@@ -155,7 +154,7 @@ def _parse_opt_str(raw: str) -> str | None:
     stripped = raw.strip()
     if not stripped or stripped.lower() in _NULL_VALUES:
         return None
-    return raw
+    return stripped
 
 
 def _parse_opt_bool(key: str, raw: str) -> bool | None:
@@ -181,21 +180,26 @@ ENV_MAP: dict[str, tuple[str, str]] = {
     "RSI_TASKS_PER_ITERATION": ("tasks_per_iteration", "int"),
     "RSI_SEED": ("seed", "int"),
     # Chat template / thinking mode
-    "RSI_SYSTEM_PROMPT": ("chat.system_prompt", "opt_str"),
+    "RSI_SYSTEM_PROMPT": ("chat.system_prompt", "opt_raw_str"),
     "RSI_ENABLE_THINKING": ("chat.enable_thinking", "opt_bool"),
     "RSI_REASONING_EFFORT": ("chat.reasoning_effort", "opt_str"),
     # Datasets
     "RSI_DATA_SEED": ("data.seed", "str"),
     "RSI_DATA_EVAL": ("data.eval", "str"),
+    "RSI_DATA_TEST": ("data.test", "opt_str"),
     "RSI_DATA_PROBES": ("data.probes", "opt_str"),
     "RSI_DATA_GENERAL": ("data.general", "opt_str"),
     "RSI_DATA_SEED_SPLIT": ("data.seed_split", "str"),
     "RSI_DATA_EVAL_SPLIT": ("data.eval_split", "str"),
+    "RSI_DATA_TEST_SPLIT": ("data.test_split", "str"),
+    "RSI_DATA_PROBES_SPLIT": ("data.probes_split", "opt_str"),
     "RSI_DATA_PROMPT_FIELD": ("data.prompt_field", "str"),
     "RSI_DATA_REFERENCE_FIELD": ("data.reference_field", "str"),
+    "RSI_EVAL_PASS_K": ("data.eval_pass_k", "int"),
     # Judge
     "RSI_JUDGE_MODEL": ("judge.model", "str"),
     "RSI_JUDGE_EVAL_MODEL": ("judge.eval_model", "opt_str"),
+    "RSI_JUDGE_EVAL_SHOW_REFERENCE": ("judge.eval_show_reference", "bool"),
     # Generation / hardware
     "RSI_GENERATE_BACKEND": ("generate.backend", "str"),
     "RSI_GENERATE_NUM_SAMPLES": ("generate.num_samples", "int"),
@@ -211,12 +215,18 @@ ENV_MAP: dict[str, tuple[str, str]] = {
     "RSI_TRAIN_BATCH_SIZE": ("train.batch_size", "int"),
     "RSI_TRAIN_GRAD_ACCUM": ("train.grad_accum", "int"),
     "RSI_TRAIN_EPOCHS": ("train.epochs", "float"),
+    "RSI_TRAIN_MAX_STEPS": ("train.max_steps", "int"),
     "RSI_TRAIN_LR": ("train.lr", "float"),
     "RSI_TRAIN_R": ("train.r", "int"),
     "RSI_TRAIN_SEED": ("train.seed", "int"),
+    "RSI_TRAIN_WARMUP_RATIO": ("train.warmup_ratio", "float"),
     "RSI_TRAIN_MERGE": ("train.merge", "bool"),
+    "RSI_TRAIN_MIN_DISTINCT_2": ("train.min_distinct_2", "float"),
+    "RSI_TRAIN_MIN_JUDGE_PARSE_RATE": ("train.min_judge_parse_rate", "float"),
     "RSI_TRAIN_PREFERENCE_ENABLED": ("train.preference.enabled", "bool"),
     "RSI_TRAIN_PREFERENCE_METHOD": ("train.preference.method", "str"),
+    "RSI_TRAIN_PREFERENCE_ON_POLICY": ("train.preference.on_policy", "bool"),
+    "RSI_TRAIN_PREFERENCE_NLL_ALPHA": ("train.preference.nll_alpha", "float"),
 }
 
 
@@ -246,12 +256,14 @@ def apply_env_overrides(
             value = _parse_float(key, raw)
         elif kind == "opt_str":
             value = _parse_opt_str(raw)
+        elif kind == "opt_raw_str":
+            stripped = raw.strip()
+            value = None if (not stripped or stripped.lower() in _NULL_VALUES) else raw
         elif kind == "opt_bool":
             value = _parse_opt_bool(key, raw)
         else:
-            value = raw
+            value = raw.strip()
         _set_nested(cfg, attr_path, value)
-        # Keep train.seed in sync with RSI_SEED unless RSI_TRAIN_SEED is set explicitly.
         if key == "RSI_SEED" and not env.get("RSI_TRAIN_SEED"):
             cfg.train.seed = value
     return cfg

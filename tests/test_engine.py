@@ -218,3 +218,109 @@ def test_mlx_engine_vlm_explicit_zero_temp_and_text_sampler(monkeypatch):
     ) == ["lm-ok"]
     assert "temp" not in lm_calls[0]
     assert lm_calls[0]["sampler"] == ("sampler", 0.8, 0.95)
+
+
+def test_middle_truncation_preserves_head_and_tail():
+    from rsi.engine import _truncate_ids_middle
+
+    ids = list(range(100))
+    trimmed = _truncate_ids_middle(ids, 20)
+    assert len(trimmed) == 20
+    assert trimmed[:5] == [0, 1, 2, 3, 4]
+    assert trimmed[-5:] == [95, 96, 97, 98, 99]
+    assert _truncate_ids_middle(ids, 200) == ids
+
+
+def test_vllm_engine_forces_top_p_one_when_greedy_and_mlx_truncates(monkeypatch):
+    import sys
+    import types
+    from rsi.config import load_config
+    from rsi.engine import MLXEngine, VLLMEngine
+
+    cfg = load_config("configs/rsi.yaml")
+    recorded_params: list[dict] = []
+
+    fake_vllm = types.ModuleType("vllm")
+
+    class FakeSamplingParams:
+        def __init__(self, **kwargs):
+            recorded_params.append(kwargs)
+
+    fake_vllm.SamplingParams = FakeSamplingParams
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+
+    class Tok:
+        chat_template = None
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": list(range(len(text)))}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "x" * len(ids)
+
+    class FakeLLM:
+        def generate(self, inputs, params):
+            return [types.SimpleNamespace(outputs=[types.SimpleNamespace(text="ok")])]
+
+    vllm_eng = VLLMEngine.__new__(VLLMEngine)
+    vllm_eng.cfg = cfg
+    vllm_eng.max_input_tokens = 256
+    vllm_eng.max_model_len = 512
+    vllm_eng.tok = Tok()
+    vllm_eng.llm = FakeLLM()
+
+    assert vllm_eng.generate_messages(
+        [[{"role": "user", "content": "hi"}]],
+        max_new_tokens=64,
+        temperature=0.0,
+        top_p=0.9,
+    ) == ["ok"]
+    assert recorded_params[0]["temperature"] == 0.0
+    assert recorded_params[0]["top_p"] == 1.0
+
+    # MLXEngine respects default self.max_input_tokens even when max_input_tokens=None
+    seen_mlx_prompts: list[str] = []
+    fake_lm = types.ModuleType("mlx_lm")
+    fake_sample = types.ModuleType("mlx_lm.sample_utils")
+    fake_sample.make_sampler = lambda temp=0.0, top_p=1.0: ("s", temp, top_p)
+
+    def fake_lm_gen(model, tok, prompt, **kwargs):
+        seen_mlx_prompts.append(prompt)
+        return "mlx-ok"
+
+    fake_lm.generate = fake_lm_gen
+    monkeypatch.setitem(sys.modules, "mlx_lm", fake_lm)
+    monkeypatch.setitem(sys.modules, "mlx_lm.sample_utils", fake_sample)
+
+    class CharTok:
+        chat_template = None
+
+        def encode(self, text, add_special_tokens=False):
+            return [ord(c) for c in text]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(chr(i) for i in ids)
+
+    mlx_eng = MLXEngine.__new__(MLXEngine)
+    mlx_eng.cfg = cfg
+    mlx_eng.is_vlm = False
+    mlx_eng.max_input_tokens = 80
+    mlx_eng.model = object()
+    mlx_eng.processor = None
+    mlx_eng.tok = CharTok()
+    assert mlx_eng.generate_messages(
+        [[{"role": "user", "content": "A" * 200}]],
+        max_new_tokens=16,
+        temperature=0.0,
+    ) == ["mlx-ok"]
+    assert len(seen_mlx_prompts[0]) == 80
+
+
+def test_is_mlx_checkpoint_detects_quantized_mlx_text_checkpoint(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"quantization": {"group_size": 64, "bits": 4}})
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.layers.0.self_attn.q_proj.scales": "a"}})
+    )
+    assert is_mlx_checkpoint(str(tmp_path)) is True

@@ -39,8 +39,10 @@ class GenerateCfg:
 class JudgeCfg:
     # same = reuse the generator; base = pin the original base model; or an HF id/path
     model: str = "same"
-    # Optional separate judge for held-out eval (e.g. "base"); None reuses judge.model.
+    # Optional separate fixed judge for held-out eval & rollback (e.g. "base").
     eval_model: str | None = None
+    # Keep eval judge blind to reference answers by default so calibration AUC is honest.
+    eval_show_reference: bool = False
     temperature: float = 0.0
     max_new_tokens: int = 512
     # Judge prompts are longer than task prompts; do not reuse generate.max_input_tokens.
@@ -65,6 +67,9 @@ class SelectCfg:
     min_preference_gap: float = 1.5
     max_preference_pairs: int = 300
     pairwise_verify: bool = True
+    # Minimum share of each iteration's tasks drawn from grounded seed tasks.
+    min_seed_ratio: float = 0.35
+    grounded_bonus: float = 2.0
 
 
 @dataclass
@@ -86,16 +91,28 @@ class ProposeCfg:
 class DataCfg:
     seed: str = "data/seed.jsonl"
     eval: str = "data/eval.jsonl"
+    # Optional locked test set evaluated once at run end (never touches rollback).
+    test: str | None = None
     probes: str | None = "data/probes.jsonl"
     seed_split: str = "train"
     eval_split: str = "train"
+    test_split: str = "train"
+    probes_split: str | None = None
     prompt_field: str = "prompt"
     reference_field: str = "reference"
     general: str | None = None
     general_ratio: float = 0.15
     include_references: bool = True
+    # Cap seed reference replay share when self-generated rows exist so references
+    # never starve self-improvement data at large seed sizes.
+    max_reference_ratio: float = 0.30
     eval_temperature: float = 0.0
     eval_max_new_tokens: int = 1024
+    # Pass@k > 1 runs k sampled rollouts on checked eval tasks to separate capability
+    # expansion from distribution sharpening.
+    eval_pass_k: int = 1
+    eval_pass_k_temperature: float = 0.7
+    leakage_threshold: float = 0.70
 
 
 @dataclass
@@ -108,17 +125,23 @@ class PreferenceCfg:
     batch_size: int = 1
     grad_accum: int = 4
     max_length: int = 4096
+    # Sample fresh on-policy rollouts from the post-SFT checkpoint before DPO so
+    # preference pairs lie on pi_SFT instead of re-using memorized SFT rollouts.
+    on_policy: bool = True
+    on_policy_tasks: int = 16
+    # IRPO/RPO NLL anchor weight on chosen responses (0.0 disables anchor).
+    nll_alpha: float = 0.2
 
 
 @dataclass
 class TrainCfg:
     backend: str = "auto"  # auto | unsloth | transformers
     resume_from: str = "base"  # base | current
-    cumulative: bool = True  # replay all previous iterations' selected data
+    cumulative: bool = True  # replay best per-prompt selected data across iterations
     load_in_4bit: bool = False
     max_seq_length: int = 4096
     r: int = 32
-    alpha: int = 32
+    alpha: int = 16
     dropout: float = 0.0
     use_rslora: bool = True
     target_modules: list[str] = field(
@@ -133,10 +156,13 @@ class TrainCfg:
         ]
     )
     epochs: float = 2.0
+    # Optional fixed optimizer step cap (>0 matches compute across iterations).
+    max_steps: int = -1
     lr: float = 2e-4
     batch_size: int = 2
     grad_accum: int = 4
-    warmup_steps: int = 10
+    warmup_steps: int = 0
+    warmup_ratio: float = 0.05
     weight_decay: float = 0.01
     seed: int = 3407
     packing: bool = False
@@ -148,6 +174,10 @@ class TrainCfg:
     response_part: str | None = None
     keep_best: bool = True
     regression_tolerance: float = 0.0
+    # Collapse and judge-health rollback guardrails.
+    min_distinct_2: float = 0.25
+    min_judge_parse_rate: float = 0.80
+    max_probe_refusal_increase: float | None = None
     preference: PreferenceCfg = field(default_factory=PreferenceCfg)
 
 
@@ -248,16 +278,36 @@ def validate_config(cfg: RSIConfig) -> None:
         errors.append("select.top_k must be >= 1")
     if cfg.select.top_k > cfg.generate.num_samples:
         errors.append("select.top_k cannot exceed generate.num_samples")
+    if cfg.select.max_samples < 1:
+        errors.append("select.max_samples must be >= 1")
+    if not (0 <= cfg.select.min_seed_ratio <= 1):
+        errors.append("select.min_seed_ratio must be in [0, 1]")
+    if cfg.propose.enabled and cfg.propose.num_tasks < 1:
+        errors.append("propose.num_tasks must be >= 1 when propose.enabled is true")
     if cfg.propose.min_mean_score > cfg.propose.max_mean_score:
         errors.append("propose.min_mean_score cannot exceed propose.max_mean_score")
     if not (0 <= cfg.data.general_ratio < 1):
         errors.append("data.general_ratio must be in [0, 1)")
+    if not (0 <= cfg.data.max_reference_ratio <= 1):
+        errors.append("data.max_reference_ratio must be in [0, 1]")
+    if cfg.data.eval_pass_k < 1:
+        errors.append("data.eval_pass_k must be >= 1")
+    if not (0 < cfg.data.leakage_threshold <= 1):
+        errors.append("data.leakage_threshold must be in (0, 1]")
     if cfg.train.backend not in {"auto", "unsloth", "transformers"}:
         errors.append("train.backend must be auto, unsloth or transformers")
     if cfg.train.resume_from not in {"base", "current"}:
         errors.append("train.resume_from must be base or current")
     if cfg.train.preference.method not in {"dpo", "orpo"}:
         errors.append("train.preference.method must be dpo or orpo")
+    if cfg.train.preference.beta <= 0:
+        errors.append("train.preference.beta must be > 0")
+    if cfg.train.preference.lr <= 0:
+        errors.append("train.preference.lr must be > 0")
+    if cfg.train.preference.epochs <= 0:
+        errors.append("train.preference.epochs must be > 0")
+    if cfg.train.preference.nll_alpha < 0:
+        errors.append("train.preference.nll_alpha must be >= 0")
     if cfg.generate.backend not in {"hf", "vllm"}:
         errors.append("generate.backend must be hf or vllm")
     if cfg.generate.dtype not in {"auto", "bfloat16", "float16", "float32"}:
@@ -285,6 +335,16 @@ def validate_config(cfg: RSIConfig) -> None:
         errors.append("train.grad_accum must be >= 1")
     if cfg.train.epochs <= 0:
         errors.append("train.epochs must be > 0")
+    if cfg.train.warmup_steps < 0:
+        errors.append("train.warmup_steps must be >= 0")
+    if not (0 <= cfg.train.warmup_ratio < 1):
+        errors.append("train.warmup_ratio must be in [0, 1)")
+    if cfg.train.regression_tolerance < 0:
+        errors.append("train.regression_tolerance must be >= 0")
+    if not (0 <= cfg.train.min_distinct_2 <= 1):
+        errors.append("train.min_distinct_2 must be in [0, 1]")
+    if not (0 <= cfg.train.min_judge_parse_rate <= 1):
+        errors.append("train.min_judge_parse_rate must be in [0, 1]")
     if cfg.judge.max_new_tokens < 128:
         errors.append("judge.max_new_tokens must be >= 128")
     if cfg.judge.max_input_tokens < 512:
@@ -295,11 +355,10 @@ def validate_config(cfg: RSIConfig) -> None:
         errors.append("train.preference.max_length must be >= 512")
     if not (0 <= cfg.train.mask_min < cfg.train.mask_max <= 1):
         errors.append("train.mask_min/max must be a valid range within [0, 1]")
-    if cfg.hub.push:
-        if not cfg.hub.dataset_repo:
-            errors.append("hub.dataset_repo is required when hub.push is true")
-        if not cfg.hub.model_repo:
-            errors.append("hub.model_repo is required when hub.push is true")
+    if cfg.hub.push and not (cfg.hub.dataset_repo or cfg.hub.model_repo):
+        errors.append(
+            "hub.dataset_repo or hub.model_repo is required when hub.push is true"
+        )
     if errors:
         raise ConfigError("Invalid config:\n- " + "\n- ".join(errors))
 
