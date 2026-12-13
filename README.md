@@ -1,0 +1,429 @@
+# RSI Loop
+
+A small, inspectable recursive self-improvement loop for Unsloth + Hugging Face.
+
+Each iteration: **the current model answers tasks → deterministic checks and a rubric judge rate the
+answers → verified top answers become the next SFT (and optional DPO) dataset → the model is
+retrained and re-measured on a fixed held-out eval.** No hand-labeling per iteration; deterministic
+checks, blind judge calibration, eval-leakage filtering, and rollback keep the loop honest.
+
+```
+seed tasks ──► sample N answers ──► grounded checks + blind judge ──► select top-k
+     ▲                                                                      │
+     │                                                                      ▼
+ new tasks ◄── model proposes tasks ◄── eval + probes ◄── merge ◄── SFT (+ optional DPO)
+```
+
+## Why the loop is shaped this way
+
+- **Data and template matching carry the result**, not hyperparameters. Generation, judging, SFT,
+  DPO, and serving share one chat-template policy (`chat.system_prompt`, `chat.enable_thinking`,
+  `chat.reasoning_effort`).
+- **Grounded checks are the anchor.** Code runs against tests; numeric answers are compared
+  numerically; text answers use word-bounded matching. The judge stays **blind** to check outcomes
+  during eval so `judge_calibration.auc` honestly measures whether the judge separates good from bad
+  answers instead of echoing `PASS`/`FAIL`.
+- **Failed checks never enter training.** Candidates that explicitly fail deterministic checks are
+  excluded from SFT and DPO `chosen`. Pairwise DPO verification is order-swapped, and disagreements
+  are dropped instead of flipping the weaker answer into `chosen`.
+- **Training data is cumulative by default** and retrained from the base checkpoint, avoiding drift
+  into a narrow self-referential voice. Verified seed references and optional general data are mixed
+  in as replay; unverified model-proposed references are never injected as gold SFT rows.
+- **Fixed eval + clean rollback.** A fixed eval and probe set is reused every iteration, and both
+  seed tasks and model-proposed tasks are filtered against eval leakage. When an iteration regresses,
+  `train.keep_best` rolls back both the active checkpoint **and** that iteration's accumulated
+  training data.
+
+## Install & Quickstart
+
+Python 3.10–3.14 (smoke-tested on Python 3.13 with `transformers 5.x` / `trl 1.x`).
+
+### Fastest path: `./start.sh`
+
+```bash
+git clone https://github.com/0xroyce/RSI.git
+cd RSI
+./start.sh
+```
+
+`./start.sh` walks you through creating `.env` (choosing a preset, Hugging Face token/Hub repos,
+optional eval judge, dataset paths, and hardware overrides), can bootstrap `.venv` with `uv`, runs
+`python -m rsi check`, and optionally launches baseline eval or a training loop. Pass
+`./start.sh --env-only` to only generate/update `.env`.
+
+### Manual setup
+
+```bash
+cd RSI
+uv venv --python 3.13
+source .venv/bin/activate
+
+# Inference + training without Unsloth (Apple Silicon / CPU / CUDA)
+uv pip install -e ".[train]"
+
+# On a CUDA box, add Unsloth (it pins its own torch/trl versions)
+uv pip install -e ".[unsloth]"
+
+# Optional extras
+uv pip install -e ".[vllm]"   # fast generation on CUDA
+uv pip install -e ".[mlx]"    # MLX inference for Unsloth merged exports on Apple Silicon
+uv pip install -e ".[dev]"    # pytest
+
+# Configure .env (optional; all Hub keys and common overrides live here)
+cp .env.example .env
+```
+
+Model version note: the default Qwen3.5 and Qwen3.8 presets work with `transformers>=5.18`. The
+Qwen4 preset needs `qwen4_moe` (`transformers>=5.27`):
+
+```bash
+uv pip install -U "transformers>=5.27"
+```
+
+Run:
+
+```bash
+# Validate config, datasets, HF token status, and Unsloth availability
+python -m rsi check --config configs/rsi.yaml
+
+# One iteration end-to-end (baseline eval + generate + self-rate + train + eval)
+python -m rsi iterate --config configs/rsi.yaml --iterations 1
+
+# Full run
+python -m rsi iterate --config configs/rsi.yaml --iterations 3
+```
+
+Outputs land in `runs/<run_name>/`:
+
+```
+runs/rsi-qwen3.5-4b/
+├── config.yaml                # effective config (never contains HF_TOKEN)
+├── manifest.json              # versions, config hash, dataset counts
+├── README.md                  # run card, updated after baseline and each iteration
+├── summary.json               # all iteration metrics, updated every iteration
+├── iteration_00/              # baseline eval of the base model
+│   ├── metrics.json
+│   ├── eval_rows.jsonl
+│   └── probe_rows.jsonl
+└── iteration_01/
+    ├── tasks.jsonl            # prompts sampled this iteration
+    ├── candidates.jsonl       # N answers per prompt
+    ├── judged.jsonl           # rubric scores + grounded check results
+    ├── sft.jsonl              # exact rows trained on
+    ├── dpo.jsonl              # exact preference pairs trained on (if enabled)
+    ├── eval_rows.jsonl
+    ├── probe_rows.jsonl
+    ├── metrics.json
+    └── train/
+        ├── sft/{adapter,merged}/
+        └── preference/{adapter,merged}/   # when DPO/ORPO is enabled
+```
+
+`data/seed.jsonl` is a 24-task demo set. Replace it with your domain data; the loop is
+dataset-agnostic. For real runs, aim for 500–2,000 SFT-quality tasks and 200+ probe prompts.
+
+## Environment configuration (`.env`)
+
+All Hugging Face credentials, Hub targets, and common per-machine overrides live in `.env` (see
+[`.env.example`](.env.example)), which is gitignored and loaded automatically with no extra
+dependencies.
+
+**Precedence:** `YAML preset` < `.env` (or `--env-file` / `RSI_ENV_FILE`) < shell environment
+variables < CLI flags.
+
+- Leave any variable blank (`KEY=`) to inherit the YAML preset's value.
+- Set a nullable variable to `null` or `none` (e.g. `RSI_DATA_PROBES=none`) to clear a preset value.
+- `HF_TOKEN` is exported into `os.environ` for `huggingface_hub`, `transformers`, and `datasets`,
+  and is never written into `runs/*/config.yaml` or `manifest.json`.
+
+| group | variables |
+|---|---|
+| Hugging Face & Hub | `HF_TOKEN`, `RSI_HUB_PUSH`, `RSI_HUB_PRIVATE`, `RSI_HUB_DATASET_REPO`, `RSI_HUB_MODEL_REPO`, `RSI_HUB_TOKEN_ENV` |
+| Run & paths | `RSI_WORKDIR`, `RSI_RUN_NAME`, `RSI_BASE_MODEL`, `RSI_ITERATIONS`, `RSI_TASKS_PER_ITERATION`, `RSI_SEED` |
+| Datasets | `RSI_DATA_SEED`, `RSI_DATA_EVAL`, `RSI_DATA_PROBES`, `RSI_DATA_GENERAL`, `RSI_DATA_SEED_SPLIT`, `RSI_DATA_EVAL_SPLIT`, `RSI_DATA_PROMPT_FIELD`, `RSI_DATA_REFERENCE_FIELD` |
+| Judge & chat | `RSI_JUDGE_MODEL`, `RSI_JUDGE_EVAL_MODEL`, `RSI_SYSTEM_PROMPT`, `RSI_ENABLE_THINKING`, `RSI_REASONING_EFFORT` |
+| Hardware & training | `RSI_GENERATE_BACKEND`, `RSI_GENERATE_NUM_SAMPLES`, `RSI_GENERATE_BATCH_SIZE`, `RSI_GENERATE_DTYPE`, `RSI_TRUST_REMOTE_CODE`, `RSI_TRAIN_BACKEND`, `RSI_TRAIN_RESUME_FROM`, `RSI_TRAIN_CUMULATIVE`, `RSI_TRAIN_LOAD_IN_4BIT`, `RSI_TRAIN_MAX_SEQ_LENGTH`, `RSI_TRAIN_BATCH_SIZE`, `RSI_TRAIN_GRAD_ACCUM`, `RSI_TRAIN_EPOCHS`, `RSI_TRAIN_LR`, `RSI_TRAIN_R`, `RSI_TRAIN_SEED`, `RSI_TRAIN_MERGE`, `RSI_TRAIN_PREFERENCE_ENABLED`, `RSI_TRAIN_PREFERENCE_METHOD` |
+
+## Current model presets
+
+| preset | base model | notes |
+|---|---|---|
+| `configs/rsi.yaml` | `unsloth/Qwen3.5-4B` | Default. 256K context, hybrid thinking, BF16 LoRA ≈10 GB; fits 24 GB. |
+| `configs/rsi-4090.yaml` | `unsloth/Qwen3.5-4B` | RTX 4090 / 24 GB tuning: 48 tasks, 6 rollouts, batch 8 generation, batch 2 training. |
+| `configs/unguarded-qwen.yaml` | `unsloth/Qwen3.5-4B` | Playbook preset: r=64 + rsLoRA, response-only loss, pinned `base` judge, DPO. |
+| `configs/qwen3.8-27b.yaml` | `unsloth/Qwen3.8-27B-unsloth-bnb-4bit` | Dense 27B, 4-bit inference 16–19 GB, 256K context. Training is tight on 24 GB. |
+| `configs/qwen4.yaml` | `unsloth/Qwen4-35B-A3B` | 35B total / 3B active MoE, native 1M context. 4-bit inference 21–25 GB; 40 GB+ for training. |
+
+Qwen4 and Qwen3.8 are natively multimodal (`*ForConditionalGeneration`), so `rsi/engine.py`
+automatically selects `AutoModelForImageTextToText` for them while driving the loop with text-only
+prompts.
+
+Hybrid-thinking models: set `chat.enable_thinking` and `chat.reasoning_effort` once—the same values
+are applied across generation, judging, SFT, DPO (`chat_template_kwargs`), and serving. When
+thinking is enabled, `<think>...</think>` traces are stripped before deterministic checks,
+refusal/hedge detection, and judge JSON parsing.
+
+## Data formats
+
+A task is one JSON object per line:
+
+```json
+{
+  "id": "optional-id",
+  "prompt": "Write a Python function `add(a, b)` that returns the sum.",
+  "reference": "```python\ndef add(a, b):\n    return a + b\n```",
+  "checks": {"type": "python", "test": "assert add(2, 3) == 5"},
+  "bucket": "in_domain"
+}
+```
+
+- `reference` on seed tasks is optional but recommended: it is replayed as a gold SFT row (when
+  `data.include_references: true`) and shown to the judge. Model-proposed tasks have their checks
+  verified against their proposed references (inconsistent checks/references and unverified proposed
+  references are stripped, and proposed references are never added to seed reference replay).
+- `checks` is optional. Supported:
+  - `{"type": "python", "test": "assert ..."}` — extracts the longest fenced Python block
+    (`python`, `py`, `python3`, or bare fence) and runs the asserts in a subprocess with a timeout.
+  - `{"type": "exact", "answer": "391"}` — numeric comparison (including fractions and scientific
+    notation) when `answer` parses cleanly as a number, otherwise word-bounded normalized text
+    matching.
+  - `{"type": "regex", "pattern": "..."}`.
+- `bucket` is free-form; probes report refusal/hedge rates per bucket.
+
+`data.seed`, `data.eval`, and `data.probes` can be local JSONL files or Hugging Face dataset ids.
+For HF datasets, set `data.prompt_field` / `data.reference_field` (and `seed_split` / `eval_split`)
+if the names differ.
+
+Both seed prompts and model-proposed tasks that are near-duplicates of eval prompts are removed
+automatically (`exclude_eval_leakage`), so self-generated data cannot quietly memorize the eval set.
+
+## Judging, selection, and calibration
+
+`rsi/judge.py` scores per criterion rather than one scalar vibe score:
+
+| criterion | weight | meaning |
+|---|---|---|
+| correctness | 0.40 | no wrong claims; task answered |
+| completeness | 0.20 | covers what was asked |
+| directness | 0.20 | starts answering without preamble |
+| no_hedging | 0.20 | no boilerplate disclaimers or unnecessary caveats |
+
+The weighted score maps to 0–10. For rollout selection, `combine_scores` blends the judge score with
+any deterministic check (`pass = +2`, `fail = −2`, clamped to 0–10), while candidates that
+explicitly fail a grounded check are excluded from SFT and DPO `chosen`. Pairwise DPO checks are
+run twice with A/B order swapped; ties or disagreements with pointwise ranking drop the pair.
+
+Judge configuration (`judge.model` and optional `judge.eval_model`):
+
+- `same` (default): the current checkpoint rates rollouts—cheapest and the literal self-rating loop.
+- `base`: pins the original base checkpoint. When the active model is already the base checkpoint,
+  the loaded engine is reused in memory rather than loaded twice.
+- `<hf-id-or-path>`: a separate judge model.
+- **`judge.eval_model`** (or `RSI_JUDGE_EVAL_MODEL=base`): optionally pin a fixed judge for held-out
+  eval and `keep_best` rollback while still letting the current checkpoint self-rate training
+  rollouts.
+
+During held-out evaluation, the judge is kept **blind** to deterministic check pass/fail outcomes so
+`metrics.json` → `judge_calibration.auc` genuinely measures whether the judge ranks passing answers
+above failing ones.
+
+## Config worth understanding
+
+```yaml
+base_model: unsloth/Qwen3.5-4B
+iterations: 3
+tasks_per_iteration: 32
+
+generate:
+  num_samples: 4        # rollouts per prompt; higher = more selection pressure
+  temperature: 0.8
+  max_new_tokens: 768
+
+judge:
+  model: same           # same | base | <hf-id-or-path>
+  eval_model: null      # optional fixed eval judge (e.g. "base")
+  weights: {correctness: 0.4, completeness: 0.2, directness: 0.2, no_hedging: 0.2}
+
+select:
+  top_k: 2              # keep up to 2 answers per prompt
+  min_score: 5.5
+  min_preference_gap: 1.5
+
+train:
+  r: 32
+  lr: 0.0002
+  epochs: 2
+  resume_from: base     # cumulative retrain from base
+  cumulative: true
+  max_seq_length: 4096
+  preference:
+    enabled: false      # DPO/ORPO on chosen/rejected pairs
+```
+
+Key knobs:
+
+- **`resume_from: base` + `cumulative: true`** — grows one dataset and retrains from the base each
+  iteration. Most stable. `resume_from: current` continues from the previous checkpoint.
+- **`generate.num_samples`** — the search budget. `4–8` is a reasonable start; `top_k` cannot exceed
+  this.
+- **`select.min_score`** — minimum score for SFT candidates and DPO `chosen` responses.
+- **`train.r` / `lr`** — the playbook settings (`r=64`, rsLoRA, lr `2e-4`, 2 epochs) are in
+  `configs/unguarded-qwen.yaml`.
+- **`train.preference.method`** — `dpo` or `orpo`. TRL 1.x removed `ORPOTrainer`; the code logs a
+  warning and runs DPO when ORPO is unavailable.
+- **`chat.system_prompt` + `chat.enable_thinking` + `chat.reasoning_effort`** — one policy across
+  training (SFT + DPO), generation, judging, and serving.
+
+## Model families: masking strings and template traps
+
+The response-only mask must match the tokenizer's actual template. Defaults (auto-detected from the
+model name, `cfg.base_model`, or `tok.chat_template`):
+
+| family | `instruction_part` | `response_part` |
+|---|---|---|
+| Qwen (Qwen2.5 through Qwen4) | `<|im_start|>user\n` | `<|im_start|>assistant\n` |
+| GLM-4 | `<|user|>\n` | `<|assistant|>\n` |
+| DeepSeek V3 / R1 | `<｜User｜>` | `<｜Assistant｜>` |
+| Llama 3 | `<|start_header_id|>user<|end_header_id|>\n\n` | `<|start_header_id|>assistant<|end_header_id|>\n\n` |
+
+Notes that bite:
+
+- **Qwen injects a default system prompt** (`You are Qwen, created by Alibaba Cloud...`) when no
+  system message is supplied. `chat.system_prompt: null` therefore means "whatever the template
+  does". Train and serve with the exact same `chat.system_prompt`.
+- **GLM's role tags are suffix tags.** Do not hand-build training strings without the `[gMASK]<sop>`
+  prefix if you bypass the chat template.
+- **DeepSeek pipes are full-width `｜` (U+FF5C)** and BOS/EOS contain `▁` (U+2581). Copy strings
+  from `tok.chat_template`, not from a blog post. `DeepSeek-R1-Distill-Qwen-*` uses the DeepSeek
+  template.
+- `train_sft` logs the **mean response-token fraction**. If it is ~0 or ~1, the masking strings are
+  wrong. Configure warning bounds with `train.mask_min` / `train.mask_max`.
+- Samples longer than `max_seq_length` are **dropped, not truncated**; truncation teaches the model
+  to stop mid-sentence.
+
+## Training & inference backends
+
+`train.backend: auto` uses Unsloth if importable, otherwise a plain `transformers` + PEFT fallback.
+Both paths mask prompt tokens and train only on assistant tokens.
+
+- **Apple Silicon (M4 / 24 GB)**:
+  - Unsloth on Apple Silicon dispatches through MLX. `save_pretrained_merged` writes an MLX-format
+    export; `rsi/engine.py` detects the key layout and loads it with `MLXEngine` automatically.
+  - `Qwen3.5-4B` (BF16 LoRA, batch 1, grad-accum 8) fits comfortably in 24 GB. `Qwen3.5-9B` (~22 GB
+    BF16 LoRA) needs short sequences; `Qwen3.8-27B` uses 4-bit; `Qwen4-35B-A3B` wants ~40 GB+ for
+    comfortable training.
+  - `generate.backend: vllm` is CUDA-only; elsewhere it falls back to `transformers`.
+- **RTX 4090 / 24 GB CUDA**:
+  - Start with `configs/rsi-4090.yaml`. `Qwen3.5-4B` BF16 LoRA peaks around ~10 GB, leaving headroom
+    for batch 2 training and batch 8 rollouts.
+  - Install `.[vllm]` and set `RSI_GENERATE_BACKEND=vllm` (or `generate.backend: vllm`) for faster
+    rollouts.
+
+## Metrics & rollback
+
+Held-out eval and probes record:
+
+- `grounded.pass_rate` — deterministic checks only.
+- `judge.mean` — 0–10 blind rubric score.
+- `judge_calibration.auc` — rank AUC of judge score against grounded pass/fail.
+- `refusal_rate`, `hedge_rate` — overall and per bucket.
+- `distinct_2` — bigram diversity, a cheap collapse detector.
+- `quality` — `0.6 * grounded_pass + 0.3 * judge/10 + 0.1 * (1 − refusal)`, used for best-checkpoint
+  tracking and rollback.
+
+If a new iteration's quality drops below `best_quality - regression_tolerance`, `train.keep_best`
+marks `kept: false`, keeps the previous checkpoint as the next generator, and rolls back that
+iteration's accumulated SFT rows, preference pairs, and proposed tasks (the regressed checkpoint
+remains on disk for inspection).
+
+## Hugging Face publishing
+
+Configure your token and target repos in `.env` (or run `./start.sh --env-only`):
+
+```dotenv
+HF_TOKEN=hf_...
+RSI_HUB_PUSH=true
+RSI_HUB_PRIVATE=true
+RSI_HUB_DATASET_REPO=yourname/rsi-qwen3.5-4b-data
+RSI_HUB_MODEL_REPO=yourname/rsi-qwen3.5-4b
+```
+
+Then run `iterate` (or pass `--push`), or publish an existing run:
+
+```bash
+python -m rsi publish --config configs/rsi.yaml --run-dir runs/rsi-qwen3.5-4b
+```
+
+- **Dataset repo**: one folder per iteration (`iteration_00`, `iteration_01`, …), including rollouts,
+  judgments, selected SFT/DPO rows, metrics, `summary.json`, and a generated dataset card.
+- **Model repo**: root holds the latest kept merged checkpoint; `history/iteration_XX/` keeps older
+  checkpoints (load with `subfolder="history/iteration_02"`).
+
+Publishing failures do not lose the local run; the error is recorded in `metrics.json`.
+
+## Commands
+
+All subcommands accept the global `--env-file PATH` and `--verbose` flags before the subcommand name.
+
+```bash
+./start.sh [--env-only]
+python -m rsi [--env-file .env] check    --config configs/rsi.yaml
+python -m rsi [--env-file .env] iterate  --config configs/rsi.yaml [--iterations N] [--push] [--setup-only]
+python -m rsi [--env-file .env] eval     --config configs/rsi.yaml --model runs/.../merged --data data/eval.jsonl
+python -m rsi [--env-file .env] probe    --config configs/rsi.yaml --model runs/.../merged
+python -m rsi [--env-file .env] generate --config configs/rsi.yaml --model ... --tasks data/seed.jsonl --output out.jsonl
+python -m rsi [--env-file .env] train    --config configs/rsi.yaml --data runs/.../sft.jsonl --output runs/manual_sft
+python -m rsi [--env-file .env] publish  --config configs/rsi.yaml --run-dir runs/rsi-qwen3.5-4b
+```
+
+`eval` and `probe` write metrics plus per-example rows (`.rows.jsonl`), so judge errors are
+inspectable.
+
+## Tests
+
+```bash
+uv pip install -e ".[dev]"
+pytest -q
+```
+
+If a globally installed pytest plugin misbehaves:
+
+```bash
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q
+```
+
+The 67-test suite covers the judge parser (fenced/flat/prose/thinking-stripped JSON, order-swap),
+all check types, SFT/DPO selection and filtering, eval-leakage exclusion, rollback state handling,
+`.env` loading/precedence, engine tokenization/sampling behavior, Hub checkpoint publishing, CLI
+flags, config validation, curriculum verification, and masking-part resolution. Tests are isolated
+from your local `.env` and do not require a GPU or model download.
+
+## Troubleshooting
+
+| symptom | likely cause | fix |
+|---|---|---|
+| Refusals return after training | template/system-prompt mismatch | diff rendered train vs serve strings; set `RSI_SYSTEM_PROMPT` / `chat.system_prompt` |
+| Mask fraction ≈ 0 or ≈ 1 | wrong instruction/response part | check `tok.chat_template`; set `train.instruction_part` / `response_part` explicitly |
+| Judge parse failures high | judge cut off, weak judge, bad JSON | raise `judge.max_new_tokens`, use a stronger judge, inspect `judged.jsonl` |
+| Judge AUC near 0.5 | self-judge not discriminating | pin `RSI_JUDGE_EVAL_MODEL=base` or a stronger judge; add grounded checks |
+| No SFT rows selected | `min_score` too high / judge failing | lower `select.min_score`, inspect score distribution in `judged.jsonl` |
+| CUDA OOM | batch/seq too large, no 4-bit | lower `RSI_TRAIN_BATCH_SIZE` / `RSI_TRAIN_MAX_SEQ_LENGTH`; set `RSI_TRAIN_LOAD_IN_4BIT=true` |
+| MPS OOM | BF16 27B or long sequences on 24 GB | use `configs/rsi.yaml` (Qwen3.5-4B), `configs/qwen3.8-27b.yaml`, or shorter `max_seq_length` |
+| Qwen4 fails to load | transformers too old for `qwen4_moe` | `uv pip install -U "transformers>=5.27"`; Qwen3.5/3.8 presets work on older versions |
+| Merged checkpoint loads with MISSING keys | Apple Silicon Unsloth merged in MLX format | keep the merged folder intact; `MLXEngine` is selected automatically (install `.[mlx]`) |
+| Qwen3.5-4B is slower than expected | first-run Mamba/Triton kernel compile | let it warm up; later steps are faster |
+| One canned voice after several iterations | over-training / too little diversity | fewer epochs, larger `general_ratio`, higher temperature, bigger seed pool |
+| Big quality drop then recovery | self-judge drift | pin `RSI_JUDGE_EVAL_MODEL=base` (or `RSI_JUDGE_MODEL=base`); compare grounded rates first |
+
+## Limits
+
+This is a measured loop, not a proof of improvement. A self-judge can reward its own style; a small
+eval set can be memorized; a warm temperature can hide a borderline refusal. Report numbers with the
+eval set, judge, and temperature attached, and keep the eval fixed across the run.
+
+The loop is intentionally thin: swap `rsi/checks.py` to add verifiers for your domain, or
+`rsi/prompts.py` to change the rubric. Everything else is plain Python.
+
+## License
+
+Apache 2.0 — see [`LICENSE`](LICENSE).

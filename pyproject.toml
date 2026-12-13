@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rsi-loop"
+version = "0.1.0"
+description = "Recursive self-improvement loop for Unsloth + Hugging Face"
+readme = "README.md"
+requires-python = ">=3.10,<3.15"
+dependencies = [
+  "datasets>=3.0.0",
+  "huggingface_hub>=0.26.0",
+  "pyyaml>=6.0",
+  "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+hf = [
+  "torch>=2.4",
+  "transformers>=5.18",
+  "accelerate>=1.0",
+]
+train = [
+  "torch>=2.4",
+  "transformers>=5.18",
+  "accelerate>=1.0",
+  "trl>=0.12",
+  "peft>=0.13",
+]
+unsloth = [
+  "unsloth>=2025.1",
+  "transformers>=5.18",
+  "trl>=0.12",
+  "peft>=0.13",
+  "accelerate>=1.0",
+]
+vllm = ["vllm>=0.7"]
+mlx = ["mlx>=0.20", "mlx-lm>=0.20", "mlx-vlm>=0.3"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+rsi = "rsi.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rsi*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff.lint]
+ignore = ["BLE001"]

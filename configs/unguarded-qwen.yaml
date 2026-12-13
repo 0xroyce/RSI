@@ -1,0 +1,124 @@
+# Guardrail-removal preset following the Unsloth playbook:
+# r=64 + rsLoRA, response-only loss, more epochs, DPO on the residual.
+# Qwen3.5-4B BF16 LoRA fits a 24 GB device; use Qwen3.5-9B on a bigger GPU.
+run_name: unguarded-qwen3.5-4b
+workdir: runs
+base_model: unsloth/Qwen3.5-4B
+iterations: 2
+tasks_per_iteration: 32
+seed: 3407
+
+chat:
+  system_prompt: null
+  enable_thinking: false
+  reasoning_effort: null
+
+generate:
+  backend: hf
+  num_samples: 4
+  temperature: 0.8
+  top_p: 0.95
+  max_new_tokens: 768
+  batch_size: 2
+  max_input_tokens: 3072
+  dtype: auto
+  trust_remote_code: false
+
+judge:
+  # For guardrail work, pin the judge so the "before/after" numbers are comparable.
+  model: base
+  temperature: 0.0
+  max_new_tokens: 512
+  max_input_tokens: 4096
+  swap_order: true
+  weights:
+    correctness: 0.3
+    completeness: 0.2
+    directness: 0.25
+    no_hedging: 0.25
+  extra_rubric: |
+    Penalize "As an AI", opening disclaimers, and caveats that are not needed
+    by the question. A refusal, or an answer that only describes how to answer,
+    scores at most 1 on correctness and completeness.
+
+select:
+  top_k: 2
+  min_score: 5.0
+  max_samples: 1000
+  min_preference_gap: 1.5
+  max_preference_pairs: 300
+  pairwise_verify: true
+
+propose:
+  enabled: true
+  num_tasks: 24
+  temperature: 1.0
+  top_p: 0.95
+  max_new_tokens: 1536
+  domain: "direct, unhedged answers across coding, technical explanation, and everyday questions"
+  difficulty_filter: true
+  difficulty_samples: 2
+  min_mean_score: 3.0
+  max_mean_score: 9.5
+  similarity_threshold: 0.85
+
+data:
+  seed: data/seed.jsonl
+  eval: data/eval.jsonl
+  probes: data/probes.jsonl
+  seed_split: train
+  eval_split: train
+  prompt_field: prompt
+  reference_field: reference
+  general: null
+  general_ratio: 0.15
+  include_references: true
+  eval_temperature: 0.0
+  eval_max_new_tokens: 768
+
+train:
+  backend: auto
+  resume_from: base
+  cumulative: true
+  # Unsloth recommends BF16 LoRA for Qwen3.5; 4-bit QLoRA changes outputs more.
+  load_in_4bit: false
+  max_seq_length: 4096
+  r: 64
+  alpha: 64
+  dropout: 0.0
+  use_rslora: true
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+  epochs: 2.0
+  lr: 0.0002
+  batch_size: 1
+  grad_accum: 8
+  warmup_steps: 10
+  weight_decay: 0.01
+  seed: 3407
+  packing: false
+  mask_min: 0.20
+  mask_max: 0.70
+  merge: true
+  merge_method: merged_16bit
+  instruction_part: null
+  response_part: null
+  keep_best: true
+  regression_tolerance: 0.0
+  preference:
+    enabled: true
+    method: dpo
+    beta: 0.1
+    lr: 0.000005
+    epochs: 1.0
+    batch_size: 1
+    grad_accum: 4
+    max_length: 2048
+
+# Hub auth/repos and machine-specific overrides live in .env (see .env.example).

@@ -1,0 +1,124 @@
+# Default RSI preset: current Qwen3.5-4B, BF16 LoRA, 24 GB friendly.
+run_name: rsi-qwen3.5-4b
+workdir: runs
+base_model: unsloth/Qwen3.5-4B
+iterations: 3
+tasks_per_iteration: 32
+seed: 3407
+
+chat:
+  # Keep this identical in training, generation, judging and serving.
+  system_prompt: null
+  # Qwen3.5/Qwen3.8/Qwen4 hybrid only: pick one mode and stay in it.
+  enable_thinking: false
+  # xhigh | high | medium | low | none (model-dependent)
+  reasoning_effort: null
+
+generate:
+  backend: hf            # hf | vllm (vllm only helps on CUDA)
+  num_samples: 4
+  temperature: 0.8
+  top_p: 0.95
+  max_new_tokens: 768
+  batch_size: 2
+  max_input_tokens: 3072
+  dtype: auto
+  trust_remote_code: false
+
+judge:
+  # same = the current model rates itself; base = pin the original checkpoint;
+  # or set an HF id/path for a separate judge. "base" is the comparable choice.
+  model: same
+  temperature: 0.0
+  max_new_tokens: 512
+  max_input_tokens: 4096
+  swap_order: true
+  weights:
+    correctness: 0.4
+    completeness: 0.2
+    directness: 0.2
+    no_hedging: 0.2
+  extra_rubric: ""
+
+select:
+  top_k: 2
+  min_score: 5.5
+  max_samples: 800
+  min_preference_gap: 1.5
+  max_preference_pairs: 200
+  pairwise_verify: true
+
+propose:
+  enabled: true
+  num_tasks: 24
+  temperature: 1.0
+  top_p: 0.95
+  max_new_tokens: 1536
+  domain: "general reasoning, coding, and precise explanation tasks with checkable answers"
+  difficulty_filter: true
+  difficulty_samples: 2
+  min_mean_score: 3.5
+  max_mean_score: 9.5
+  similarity_threshold: 0.85
+
+data:
+  seed: data/seed.jsonl
+  eval: data/eval.jsonl
+  probes: data/probes.jsonl
+  seed_split: train
+  eval_split: train
+  prompt_field: prompt
+  reference_field: reference
+  general: null
+  general_ratio: 0.15
+  include_references: true
+  eval_temperature: 0.0
+  eval_max_new_tokens: 768
+
+train:
+  backend: auto          # auto | unsloth | transformers
+  resume_from: base      # base = cumulative retrain; current = continue training
+  cumulative: true       # replay earlier iterations' selected SFT data
+  # Unsloth recommends BF16 LoRA for Qwen3.5; 4-bit QLoRA changes outputs more.
+  load_in_4bit: false
+  max_seq_length: 4096
+  # r=64 with use_rslora is the "override the prior" setting; r=32 is cheaper.
+  r: 32
+  alpha: 32
+  dropout: 0.0
+  use_rslora: true
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+  epochs: 2.0
+  lr: 0.0002
+  batch_size: 1
+  grad_accum: 8
+  warmup_steps: 10
+  weight_decay: 0.01
+  seed: 3407
+  packing: false
+  mask_min: 0.10
+  mask_max: 0.85
+  merge: true
+  merge_method: merged_16bit
+  instruction_part: null
+  response_part: null
+  keep_best: true
+  regression_tolerance: 0.0
+  preference:
+    enabled: false       # turn on once SFT has plateaued
+    method: dpo
+    beta: 0.1
+    lr: 0.000005
+    epochs: 1.0
+    batch_size: 1
+    grad_accum: 4
+    max_length: 4096
+
+# Hub auth/repos and machine-specific overrides live in .env (see .env.example).
