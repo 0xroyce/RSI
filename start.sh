@@ -11,10 +11,12 @@ usage() {
   cat <<'EOF'
 Usage: ./start.sh [--env-only] [--env-file PATH] [--help]
 
-Interactive setup wizard for RSI Loop:
-  1. Walks through creating or updating .env (preserving any extra keys)
+Interactive setup for RSI Loop:
+  1. Sets up a focused .env (HF token, Hub repos, and optional path/model overrides)
   2. Checks Python environment and validates config/data (`python -m rsi check`)
   3. Optionally launches baseline eval, 1 iteration, or a full run
+
+All training, LoRA, judge, and DPO hyperparameters live in configs/*.yaml.
 
 Options:
   --env-only        Only create/update .env and exit
@@ -60,7 +62,6 @@ read_existing() {
     \"*\")
       val="${val#\"}"
       val="${val%\"}"
-      # Unescape \" and \\ once so re-runs do not double-escape.
       val="$(printf '%s' "$val" | sed -e 's/\\"/"/g' -e 's/\\\\/\\/g')"
       ;;
     \'*\')
@@ -68,7 +69,6 @@ read_existing() {
       val="${val%\'}"
       ;;
     *)
-      # Strip inline comment preceded by whitespace.
       val="$(printf '%s' "$val" | sed -E -e 's/[[:space:]]+#.*$//' -e 's/[[:space:]]*$//')"
       ;;
   esac
@@ -164,14 +164,14 @@ prompt_yes_no() {
 }
 
 echo "=========================================="
-echo "  RSI Loop — Interactive Setup (.env)"
+echo "  RSI Loop — Setup (.env)"
 echo "=========================================="
 echo "Target env file: $ENV_FILE"
 echo "Tip: press Enter to keep [default], or type '-' to clear a value."
 echo
 
-# 1. Choose preset
-echo "Choose a YAML preset:"
+# 1. Choose YAML preset
+echo "Choose a YAML preset (edit the YAML for LoRA/judge/DPO knobs):"
 echo "  1) configs/rsi.yaml             (Qwen3.5-4B, BF16 LoRA — default, 24 GB Mac/CUDA)"
 echo "  2) configs/rsi-4090.yaml        (Qwen3.5-4B — RTX 4090 / 24 GB CUDA tuned)"
 echo "  3) configs/unguarded-qwen.yaml  (Qwen3.5-4B — guardrail-removal, r=64 + rsLoRA + on-policy DPO)"
@@ -197,67 +197,18 @@ esac
 echo "Selected preset: $CONFIG_PATH"
 echo
 
-# Load all existing values (leaving unset ones blank so YAML presets stay in control).
+# Load existing values (blank = inherit YAML preset).
 HF_TOKEN="$(read_existing HF_TOKEN "")"
 RSI_HUB_PUSH="$(read_existing RSI_HUB_PUSH "")"
 RSI_HUB_PRIVATE="$(read_existing RSI_HUB_PRIVATE "")"
 RSI_HUB_DATASET_REPO="$(read_existing RSI_HUB_DATASET_REPO "")"
 RSI_HUB_MODEL_REPO="$(read_existing RSI_HUB_MODEL_REPO "")"
-RSI_HUB_TOKEN_ENV="$(read_existing RSI_HUB_TOKEN_ENV "")"
 
 RSI_WORKDIR="$(read_existing RSI_WORKDIR "")"
 RSI_RUN_NAME="$(read_existing RSI_RUN_NAME "")"
 RSI_BASE_MODEL="$(read_existing RSI_BASE_MODEL "")"
-RSI_ITERATIONS="$(read_existing RSI_ITERATIONS "")"
-RSI_TASKS_PER_ITERATION="$(read_existing RSI_TASKS_PER_ITERATION "")"
-RSI_SEED="$(read_existing RSI_SEED "")"
-
 RSI_DATA_SEED="$(read_existing RSI_DATA_SEED "")"
 RSI_DATA_EVAL="$(read_existing RSI_DATA_EVAL "")"
-RSI_DATA_TEST="$(read_existing RSI_DATA_TEST "")"
-RSI_DATA_PROBES="$(read_existing RSI_DATA_PROBES "")"
-RSI_DATA_GENERAL="$(read_existing RSI_DATA_GENERAL "")"
-RSI_DATA_SEED_SPLIT="$(read_existing RSI_DATA_SEED_SPLIT "")"
-RSI_DATA_EVAL_SPLIT="$(read_existing RSI_DATA_EVAL_SPLIT "")"
-RSI_DATA_TEST_SPLIT="$(read_existing RSI_DATA_TEST_SPLIT "")"
-RSI_DATA_PROBES_SPLIT="$(read_existing RSI_DATA_PROBES_SPLIT "")"
-RSI_DATA_PROMPT_FIELD="$(read_existing RSI_DATA_PROMPT_FIELD "")"
-RSI_DATA_REFERENCE_FIELD="$(read_existing RSI_DATA_REFERENCE_FIELD "")"
-RSI_EVAL_PASS_K="$(read_existing RSI_EVAL_PASS_K "")"
-
-RSI_JUDGE_MODEL="$(read_existing RSI_JUDGE_MODEL "")"
-RSI_JUDGE_EVAL_MODEL="$(read_existing RSI_JUDGE_EVAL_MODEL "")"
-RSI_JUDGE_EVAL_SHOW_REFERENCE="$(read_existing RSI_JUDGE_EVAL_SHOW_REFERENCE "")"
-RSI_SYSTEM_PROMPT="$(read_existing RSI_SYSTEM_PROMPT "")"
-RSI_ENABLE_THINKING="$(read_existing RSI_ENABLE_THINKING "")"
-RSI_REASONING_EFFORT="$(read_existing RSI_REASONING_EFFORT "")"
-
-RSI_GENERATE_BACKEND="$(read_existing RSI_GENERATE_BACKEND "")"
-RSI_GENERATE_NUM_SAMPLES="$(read_existing RSI_GENERATE_NUM_SAMPLES "")"
-RSI_GENERATE_BATCH_SIZE="$(read_existing RSI_GENERATE_BATCH_SIZE "")"
-RSI_GENERATE_DTYPE="$(read_existing RSI_GENERATE_DTYPE "")"
-RSI_TRUST_REMOTE_CODE="$(read_existing RSI_TRUST_REMOTE_CODE "")"
-
-RSI_TRAIN_BACKEND="$(read_existing RSI_TRAIN_BACKEND "")"
-RSI_TRAIN_RESUME_FROM="$(read_existing RSI_TRAIN_RESUME_FROM "")"
-RSI_TRAIN_CUMULATIVE="$(read_existing RSI_TRAIN_CUMULATIVE "")"
-RSI_TRAIN_LOAD_IN_4BIT="$(read_existing RSI_TRAIN_LOAD_IN_4BIT "")"
-RSI_TRAIN_MAX_SEQ_LENGTH="$(read_existing RSI_TRAIN_MAX_SEQ_LENGTH "")"
-RSI_TRAIN_BATCH_SIZE="$(read_existing RSI_TRAIN_BATCH_SIZE "")"
-RSI_TRAIN_GRAD_ACCUM="$(read_existing RSI_TRAIN_GRAD_ACCUM "")"
-RSI_TRAIN_EPOCHS="$(read_existing RSI_TRAIN_EPOCHS "")"
-RSI_TRAIN_MAX_STEPS="$(read_existing RSI_TRAIN_MAX_STEPS "")"
-RSI_TRAIN_LR="$(read_existing RSI_TRAIN_LR "")"
-RSI_TRAIN_R="$(read_existing RSI_TRAIN_R "")"
-RSI_TRAIN_SEED="$(read_existing RSI_TRAIN_SEED "")"
-RSI_TRAIN_WARMUP_RATIO="$(read_existing RSI_TRAIN_WARMUP_RATIO "")"
-RSI_TRAIN_MERGE="$(read_existing RSI_TRAIN_MERGE "")"
-RSI_TRAIN_MIN_DISTINCT_2="$(read_existing RSI_TRAIN_MIN_DISTINCT_2 "")"
-RSI_TRAIN_MIN_JUDGE_PARSE_RATE="$(read_existing RSI_TRAIN_MIN_JUDGE_PARSE_RATE "")"
-RSI_TRAIN_PREFERENCE_ENABLED="$(read_existing RSI_TRAIN_PREFERENCE_ENABLED "")"
-RSI_TRAIN_PREFERENCE_METHOD="$(read_existing RSI_TRAIN_PREFERENCE_METHOD "")"
-RSI_TRAIN_PREFERENCE_ON_POLICY="$(read_existing RSI_TRAIN_PREFERENCE_ON_POLICY "")"
-RSI_TRAIN_PREFERENCE_NLL_ALPHA="$(read_existing RSI_TRAIN_PREFERENCE_NLL_ALPHA "")"
 
 # 2. Hugging Face auth & Hub
 echo "--- Hugging Face & Publishing ---"
@@ -285,40 +236,18 @@ else
 fi
 echo
 
-# 3. Run basics
-echo "--- Run Basics (blank = use preset default) ---"
-RSI_RUN_NAME="$(prompt_val "Run name (RSI_RUN_NAME)" "$RSI_RUN_NAME" "preset default")"
-RSI_WORKDIR="$(prompt_val "Output directory (RSI_WORKDIR)" "$RSI_WORKDIR" "preset default: runs")"
-RSI_ITERATIONS="$(prompt_val "Iterations (RSI_ITERATIONS)" "$RSI_ITERATIONS" "preset default")"
-RSI_JUDGE_EVAL_MODEL="$(prompt_val "Held-out eval judge (RSI_JUDGE_EVAL_MODEL: base | same | <hf-id>)" "$RSI_JUDGE_EVAL_MODEL" "preset default")"
-echo
-
-# 4. Optional dataset overrides
-if prompt_yes_no "Override datasets (seed / eval / test / probes / general)?" "n"; then
-  RSI_DATA_SEED="$(prompt_val "Seed tasks path or HF id (RSI_DATA_SEED)" "$RSI_DATA_SEED" "data/seed.jsonl")"
-  RSI_DATA_EVAL="$(prompt_val "Eval (dev) tasks path or HF id (RSI_DATA_EVAL)" "$RSI_DATA_EVAL" "data/eval.jsonl")"
-  RSI_DATA_TEST="$(prompt_val "Locked test set path or HF id (RSI_DATA_TEST)" "$RSI_DATA_TEST" "none")"
-  RSI_DATA_PROBES="$(prompt_val "Probes path or 'none' (RSI_DATA_PROBES)" "$RSI_DATA_PROBES" "data/probes.jsonl")"
-  RSI_DATA_GENERAL="$(prompt_val "General replay local JSONL path (RSI_DATA_GENERAL)" "$RSI_DATA_GENERAL" "none")"
+# 3. Optional local overrides
+if prompt_yes_no "Override run paths, base model, or datasets locally?" "n"; then
+  RSI_WORKDIR="$(prompt_val "Output directory (RSI_WORKDIR)" "$RSI_WORKDIR" "preset default: runs")"
+  RSI_RUN_NAME="$(prompt_val "Run name (RSI_RUN_NAME)" "$RSI_RUN_NAME" "preset default")"
+  RSI_BASE_MODEL="$(prompt_val "Base model (RSI_BASE_MODEL)" "$RSI_BASE_MODEL" "preset default")"
+  RSI_DATA_SEED="$(prompt_val "Seed dataset path or HF id (RSI_DATA_SEED)" "$RSI_DATA_SEED" "data/seed.jsonl")"
+  RSI_DATA_EVAL="$(prompt_val "Eval dataset path or HF id (RSI_DATA_EVAL)" "$RSI_DATA_EVAL" "data/eval.jsonl")"
   echo
 fi
 
-# 5. Optional model / hardware overrides
-if prompt_yes_no "Override model, chat mode, or hardware/training knobs?" "n"; then
-  RSI_BASE_MODEL="$(prompt_val "Base model override (RSI_BASE_MODEL)" "$RSI_BASE_MODEL" "preset default")"
-  RSI_JUDGE_MODEL="$(prompt_val "Training self-judge (RSI_JUDGE_MODEL: same | base | <hf-id>)" "$RSI_JUDGE_MODEL" "preset default")"
-  RSI_ENABLE_THINKING="$(prompt_val "Hybrid thinking (RSI_ENABLE_THINKING: false | true | null)" "$RSI_ENABLE_THINKING" "preset default")"
-  RSI_SYSTEM_PROMPT="$(prompt_val "System prompt (RSI_SYSTEM_PROMPT)" "$RSI_SYSTEM_PROMPT" "preset default")"
-  RSI_GENERATE_BACKEND="$(prompt_val "Generation backend (RSI_GENERATE_BACKEND: hf | vllm)" "$RSI_GENERATE_BACKEND" "preset default")"
-  RSI_GENERATE_BATCH_SIZE="$(prompt_val "Generation batch size (RSI_GENERATE_BATCH_SIZE)" "$RSI_GENERATE_BATCH_SIZE" "preset default")"
-  RSI_TRAIN_BACKEND="$(prompt_val "Training backend (RSI_TRAIN_BACKEND: auto | unsloth | transformers)" "$RSI_TRAIN_BACKEND" "preset default")"
-  RSI_TRAIN_LOAD_IN_4BIT="$(prompt_val "Load in 4-bit (RSI_TRAIN_LOAD_IN_4BIT: false | true)" "$RSI_TRAIN_LOAD_IN_4BIT" "preset default")"
-  RSI_TRAIN_PREFERENCE_ENABLED="$(prompt_val "Enable DPO preference stage (RSI_TRAIN_PREFERENCE_ENABLED: false | true)" "$RSI_TRAIN_PREFERENCE_ENABLED" "preset default")"
-  echo
-fi
-
-# Collect any extra custom keys from the existing .env so nothing is ever wiped.
-MANAGED_RE='^(HF_TOKEN|RSI_HUB_(PUSH|PRIVATE|DATASET_REPO|MODEL_REPO|TOKEN_ENV)|RSI_(WORKDIR|RUN_NAME|BASE_MODEL|ITERATIONS|TASKS_PER_ITERATION|SEED)|RSI_DATA_(SEED|EVAL|TEST|PROBES|GENERAL|SEED_SPLIT|EVAL_SPLIT|TEST_SPLIT|PROBES_SPLIT|PROMPT_FIELD|REFERENCE_FIELD)|RSI_EVAL_PASS_K|RSI_JUDGE_(MODEL|EVAL_MODEL|EVAL_SHOW_REFERENCE)|RSI_(SYSTEM_PROMPT|ENABLE_THINKING|REASONING_EFFORT)|RSI_GENERATE_(BACKEND|NUM_SAMPLES|BATCH_SIZE|DTYPE)|RSI_TRUST_REMOTE_CODE|RSI_TRAIN_(BACKEND|RESUME_FROM|CUMULATIVE|LOAD_IN_4BIT|MAX_SEQ_LENGTH|BATCH_SIZE|GRAD_ACCUM|EPOCHS|MAX_STEPS|LR|R|SEED|WARMUP_RATIO|MERGE|MIN_DISTINCT_2|MIN_JUDGE_PARSE_RATE)|RSI_TRAIN_PREFERENCE_(ENABLED|METHOD|ON_POLICY|NLL_ALPHA))='
+# Preserve any extra custom variables already in .env.
+MANAGED_RE='^(HF_TOKEN|RSI_HUB_(PUSH|PRIVATE|DATASET_REPO|MODEL_REPO)|RSI_(WORKDIR|RUN_NAME|BASE_MODEL)|RSI_DATA_(SEED|EVAL))='
 EXTRA_LINES=""
 if [ -f "$ENV_FILE" ]; then
   EXTRA_LINES="$(grep -E '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | sed -e 's/^[[:space:]]*//' -e 's/^export[[:space:]]+//' | grep -Ev "$MANAGED_RE" || true)"
@@ -328,7 +257,8 @@ mkdir -p "$(dirname "$ENV_FILE")"
 TMP_ENV="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
 cat > "$TMP_ENV" <<EOF
 # Local runtime config (gitignored). Shell env vars override .env; .env overrides YAML presets.
-# Re-run ./start.sh anytime to update, or edit this file directly.
+# All model/training/judge/DPO hyperparameters live in configs/*.yaml.
+# Leave any optional override blank to keep your YAML preset value.
 
 # --- Hugging Face auth & Hub publishing ---
 HF_TOKEN=$(format_env_val "$HF_TOKEN")
@@ -336,65 +266,13 @@ RSI_HUB_PUSH=$(format_env_val "$RSI_HUB_PUSH")
 RSI_HUB_PRIVATE=$(format_env_val "$RSI_HUB_PRIVATE")
 RSI_HUB_DATASET_REPO=$(format_env_val "$RSI_HUB_DATASET_REPO")
 RSI_HUB_MODEL_REPO=$(format_env_val "$RSI_HUB_MODEL_REPO")
-RSI_HUB_TOKEN_ENV=$(format_env_val "$RSI_HUB_TOKEN_ENV")
 
-# --- Run & paths ---
+# --- Optional local overrides (blank = use YAML preset) ---
 RSI_WORKDIR=$(format_env_val "$RSI_WORKDIR")
 RSI_RUN_NAME=$(format_env_val "$RSI_RUN_NAME")
 RSI_BASE_MODEL=$(format_env_val "$RSI_BASE_MODEL")
-RSI_ITERATIONS=$(format_env_val "$RSI_ITERATIONS")
-RSI_TASKS_PER_ITERATION=$(format_env_val "$RSI_TASKS_PER_ITERATION")
-RSI_SEED=$(format_env_val "$RSI_SEED")
-
-# --- Datasets (local JSONL paths or HF dataset ids; general is local JSONL) ---
 RSI_DATA_SEED=$(format_env_val "$RSI_DATA_SEED")
 RSI_DATA_EVAL=$(format_env_val "$RSI_DATA_EVAL")
-RSI_DATA_TEST=$(format_env_val "$RSI_DATA_TEST")
-RSI_DATA_PROBES=$(format_env_val "$RSI_DATA_PROBES")
-RSI_DATA_GENERAL=$(format_env_val "$RSI_DATA_GENERAL")
-RSI_DATA_SEED_SPLIT=$(format_env_val "$RSI_DATA_SEED_SPLIT")
-RSI_DATA_EVAL_SPLIT=$(format_env_val "$RSI_DATA_EVAL_SPLIT")
-RSI_DATA_TEST_SPLIT=$(format_env_val "$RSI_DATA_TEST_SPLIT")
-RSI_DATA_PROBES_SPLIT=$(format_env_val "$RSI_DATA_PROBES_SPLIT")
-RSI_DATA_PROMPT_FIELD=$(format_env_val "$RSI_DATA_PROMPT_FIELD")
-RSI_DATA_REFERENCE_FIELD=$(format_env_val "$RSI_DATA_REFERENCE_FIELD")
-RSI_EVAL_PASS_K=$(format_env_val "$RSI_EVAL_PASS_K")
-
-# --- Judge & chat template ---
-RSI_JUDGE_MODEL=$(format_env_val "$RSI_JUDGE_MODEL")
-RSI_JUDGE_EVAL_MODEL=$(format_env_val "$RSI_JUDGE_EVAL_MODEL")
-RSI_JUDGE_EVAL_SHOW_REFERENCE=$(format_env_val "$RSI_JUDGE_EVAL_SHOW_REFERENCE")
-RSI_SYSTEM_PROMPT=$(format_env_val "$RSI_SYSTEM_PROMPT")
-RSI_ENABLE_THINKING=$(format_env_val "$RSI_ENABLE_THINKING")
-RSI_REASONING_EFFORT=$(format_env_val "$RSI_REASONING_EFFORT")
-
-# --- Hardware / backend overrides ---
-RSI_GENERATE_BACKEND=$(format_env_val "$RSI_GENERATE_BACKEND")
-RSI_GENERATE_NUM_SAMPLES=$(format_env_val "$RSI_GENERATE_NUM_SAMPLES")
-RSI_GENERATE_BATCH_SIZE=$(format_env_val "$RSI_GENERATE_BATCH_SIZE")
-RSI_GENERATE_DTYPE=$(format_env_val "$RSI_GENERATE_DTYPE")
-RSI_TRUST_REMOTE_CODE=$(format_env_val "$RSI_TRUST_REMOTE_CODE")
-
-RSI_TRAIN_BACKEND=$(format_env_val "$RSI_TRAIN_BACKEND")
-RSI_TRAIN_RESUME_FROM=$(format_env_val "$RSI_TRAIN_RESUME_FROM")
-RSI_TRAIN_CUMULATIVE=$(format_env_val "$RSI_TRAIN_CUMULATIVE")
-RSI_TRAIN_LOAD_IN_4BIT=$(format_env_val "$RSI_TRAIN_LOAD_IN_4BIT")
-RSI_TRAIN_MAX_SEQ_LENGTH=$(format_env_val "$RSI_TRAIN_MAX_SEQ_LENGTH")
-RSI_TRAIN_BATCH_SIZE=$(format_env_val "$RSI_TRAIN_BATCH_SIZE")
-RSI_TRAIN_GRAD_ACCUM=$(format_env_val "$RSI_TRAIN_GRAD_ACCUM")
-RSI_TRAIN_EPOCHS=$(format_env_val "$RSI_TRAIN_EPOCHS")
-RSI_TRAIN_MAX_STEPS=$(format_env_val "$RSI_TRAIN_MAX_STEPS")
-RSI_TRAIN_LR=$(format_env_val "$RSI_TRAIN_LR")
-RSI_TRAIN_R=$(format_env_val "$RSI_TRAIN_R")
-RSI_TRAIN_SEED=$(format_env_val "$RSI_TRAIN_SEED")
-RSI_TRAIN_WARMUP_RATIO=$(format_env_val "$RSI_TRAIN_WARMUP_RATIO")
-RSI_TRAIN_MERGE=$(format_env_val "$RSI_TRAIN_MERGE")
-RSI_TRAIN_MIN_DISTINCT_2=$(format_env_val "$RSI_TRAIN_MIN_DISTINCT_2")
-RSI_TRAIN_MIN_JUDGE_PARSE_RATE=$(format_env_val "$RSI_TRAIN_MIN_JUDGE_PARSE_RATE")
-RSI_TRAIN_PREFERENCE_ENABLED=$(format_env_val "$RSI_TRAIN_PREFERENCE_ENABLED")
-RSI_TRAIN_PREFERENCE_METHOD=$(format_env_val "$RSI_TRAIN_PREFERENCE_METHOD")
-RSI_TRAIN_PREFERENCE_ON_POLICY=$(format_env_val "$RSI_TRAIN_PREFERENCE_ON_POLICY")
-RSI_TRAIN_PREFERENCE_NLL_ALPHA=$(format_env_val "$RSI_TRAIN_PREFERENCE_NLL_ALPHA")
 EOF
 if [ -n "$EXTRA_LINES" ]; then
   printf '\n# --- Custom variables (preserved) ---\n%s\n' "$EXTRA_LINES" >> "$TMP_ENV"

@@ -53,10 +53,10 @@ cd RSI
 ./start.sh
 ```
 
-`./start.sh` walks you through creating `.env` (choosing a preset, Hugging Face token/Hub repos,
-optional eval judge, dataset paths, and hardware overrides), preserves any extra custom keys, can
-bootstrap `.venv` with `uv`, runs `python -m rsi check`, and optionally launches baseline eval or a
-training loop. Pass `./start.sh --env-only` (or `--env-file PATH`) to only generate/update an env file.
+`./start.sh` walks you through creating a small `.env` (Hugging Face token, Hub repos, and optional
+local path/model/dataset overrides), preserves any extra custom keys, can bootstrap `.venv` with `uv`,
+runs `python -m rsi check`, and optionally launches baseline eval or a training loop. Pass
+`./start.sh --env-only` (or `--env-file PATH`) to only generate/update an env file.
 
 ### Manual setup
 
@@ -131,25 +131,21 @@ dataset-agnostic. For real runs, aim for 500–2,000 SFT-quality tasks and 200+ 
 
 ## Environment configuration (`.env`)
 
-All Hugging Face credentials, Hub targets, and common per-machine overrides live in `.env` (see
-[`.env.example`](.env.example)), which is gitignored and loaded automatically with no extra
-dependencies.
+`.env` (see [`.env.example`](.env.example), gitignored) stays intentionally minimal: **Hugging Face
+auth/Hub repos plus a handful of local path/model/dataset overrides.** All training, LoRA, judge,
+and DPO hyperparameters live in `configs/*.yaml`.
 
 **Precedence:** `YAML preset` < `.env` (or `--env-file` / `RSI_ENV_FILE`) < shell environment
 variables < CLI flags.
 
-- Leave any variable blank (`KEY=`) to inherit the YAML preset's value.
-- Set a nullable variable to `null` or `none` (e.g. `RSI_DATA_PROBES=none`) to clear a preset value.
+- Leave any optional variable blank (`KEY=`) to use the YAML preset's value.
 - `HF_TOKEN` is exported into `os.environ` for `huggingface_hub`, `transformers`, and `datasets`,
   and is never written into `runs/*/config.yaml` or `manifest.json`.
 
 | group | variables |
 |---|---|
-| Hugging Face & Hub | `HF_TOKEN`, `RSI_HUB_PUSH`, `RSI_HUB_PRIVATE`, `RSI_HUB_DATASET_REPO`, `RSI_HUB_MODEL_REPO`, `RSI_HUB_TOKEN_ENV` |
-| Run & paths | `RSI_WORKDIR`, `RSI_RUN_NAME`, `RSI_BASE_MODEL`, `RSI_ITERATIONS`, `RSI_TASKS_PER_ITERATION`, `RSI_SEED` |
-| Datasets & eval | `RSI_DATA_SEED`, `RSI_DATA_EVAL`, `RSI_DATA_TEST`, `RSI_DATA_PROBES`, `RSI_DATA_GENERAL`, `RSI_DATA_SEED_SPLIT`, `RSI_DATA_EVAL_SPLIT`, `RSI_DATA_TEST_SPLIT`, `RSI_DATA_PROBES_SPLIT`, `RSI_DATA_PROMPT_FIELD`, `RSI_DATA_REFERENCE_FIELD`, `RSI_EVAL_PASS_K` |
-| Judge & chat | `RSI_JUDGE_MODEL`, `RSI_JUDGE_EVAL_MODEL`, `RSI_JUDGE_EVAL_SHOW_REFERENCE`, `RSI_SYSTEM_PROMPT`, `RSI_ENABLE_THINKING`, `RSI_REASONING_EFFORT` |
-| Hardware & training | `RSI_GENERATE_BACKEND`, `RSI_GENERATE_NUM_SAMPLES`, `RSI_GENERATE_BATCH_SIZE`, `RSI_GENERATE_DTYPE`, `RSI_TRUST_REMOTE_CODE`, `RSI_TRAIN_BACKEND`, `RSI_TRAIN_RESUME_FROM`, `RSI_TRAIN_CUMULATIVE`, `RSI_TRAIN_LOAD_IN_4BIT`, `RSI_TRAIN_MAX_SEQ_LENGTH`, `RSI_TRAIN_BATCH_SIZE`, `RSI_TRAIN_GRAD_ACCUM`, `RSI_TRAIN_EPOCHS`, `RSI_TRAIN_MAX_STEPS`, `RSI_TRAIN_LR`, `RSI_TRAIN_R`, `RSI_TRAIN_SEED`, `RSI_TRAIN_WARMUP_RATIO`, `RSI_TRAIN_MERGE`, `RSI_TRAIN_MIN_DISTINCT_2`, `RSI_TRAIN_MIN_JUDGE_PARSE_RATE`, `RSI_TRAIN_PREFERENCE_ENABLED`, `RSI_TRAIN_PREFERENCE_METHOD`, `RSI_TRAIN_PREFERENCE_ON_POLICY`, `RSI_TRAIN_PREFERENCE_NLL_ALPHA` |
+| Hugging Face & Hub | `HF_TOKEN`, `RSI_HUB_PUSH`, `RSI_HUB_PRIVATE`, `RSI_HUB_DATASET_REPO`, `RSI_HUB_MODEL_REPO` |
+| Optional local overrides | `RSI_WORKDIR`, `RSI_RUN_NAME`, `RSI_BASE_MODEL`, `RSI_DATA_SEED`, `RSI_DATA_EVAL` |
 
 ## Current model presets
 
@@ -226,9 +222,8 @@ Judge configuration (`judge.model` and optional `judge.eval_model`):
 - `base`: pins the original base checkpoint. When the active model is already the base checkpoint,
   the loaded engine is reused in memory rather than loaded twice.
 - `<hf-id-or-path>`: a separate judge model.
-- **`judge.eval_model`** (or `RSI_JUDGE_EVAL_MODEL=base`): optionally pin a fixed judge for held-out
-  eval and `keep_best` rollback while still letting the current checkpoint self-rate training
-  rollouts.
+- **`judge.eval_model`**: pin a fixed judge (default `base` in all presets) for held-out eval and
+  `keep_best` rollback while still letting the current checkpoint self-rate training rollouts.
 
 During held-out evaluation, the judge is kept **blind** to deterministic check pass/fail outcomes so
 `metrics.json` → `judge_calibration.auc` genuinely measures whether the judge ranks passing answers
@@ -332,8 +327,7 @@ Both paths mask prompt tokens and train only on assistant tokens.
 - **RTX 4090 / 24 GB CUDA**:
   - Start with `configs/rsi-4090.yaml`. `Qwen3.5-4B` BF16 LoRA peaks around ~10 GB, leaving headroom
     for batch 2 training and batch 8 rollouts.
-  - Install `.[vllm]` and set `RSI_GENERATE_BACKEND=vllm` (or `generate.backend: vllm`) for faster
-    rollouts.
+  - Install `.[vllm]` and set `generate.backend: vllm` in your YAML config for faster rollouts.
 
 ## Metrics & rollback
 
@@ -425,18 +419,18 @@ your local `.env` and do not require a GPU or model download.
 
 | symptom | likely cause | fix |
 |---|---|---|
-| Refusals return after training | template/system-prompt mismatch | diff rendered train vs serve strings; set `RSI_SYSTEM_PROMPT` / `chat.system_prompt` |
+| Refusals return after training | template/system-prompt mismatch | diff rendered train vs serve strings; match `chat.system_prompt` in YAML |
 | Mask fraction ≈ 0 or ≈ 1 | wrong instruction/response part | check `tok.chat_template`; set `train.instruction_part` / `response_part` explicitly |
 | Judge parse failures high | judge cut off, weak judge, bad JSON | raise `judge.max_new_tokens`, use a stronger judge, inspect `judged.jsonl` |
-| Judge AUC near 0.5 | self-judge not discriminating | pin `RSI_JUDGE_EVAL_MODEL=base` or a stronger judge; add grounded checks |
+| Judge AUC near 0.5 | self-judge not discriminating | pin `judge.eval_model: base` or a stronger judge; add grounded checks |
 | No SFT rows selected | `min_score` too high / judge failing | lower `select.min_score`, inspect score distribution in `judged.jsonl` |
-| CUDA OOM | batch/seq too large, no 4-bit | lower `RSI_TRAIN_BATCH_SIZE` / `RSI_TRAIN_MAX_SEQ_LENGTH`; set `RSI_TRAIN_LOAD_IN_4BIT=true` |
+| CUDA OOM | batch/seq too large, no 4-bit | lower `train.batch_size` / `train.max_seq_length`; set `train.load_in_4bit: true` |
 | MPS OOM | BF16 27B or long sequences on 24 GB | use `configs/rsi.yaml` (Qwen3.5-4B), `configs/qwen3.8-27b.yaml`, or shorter `max_seq_length` |
 | Qwen4 fails to load | transformers too old for `qwen4_moe` | `uv pip install -U "transformers>=5.27"`; Qwen3.5/3.8 presets work on older versions |
 | Merged checkpoint loads with MISSING keys | Apple Silicon Unsloth merged in MLX format | keep the merged folder intact; `MLXEngine` is selected automatically (install `.[mlx]`) |
 | Qwen3.5-4B is slower than expected | first-run Mamba/Triton kernel compile | let it warm up; later steps are faster |
 | One canned voice after several iterations | over-training / too little diversity | fewer epochs, larger `general_ratio`, higher temperature, bigger seed pool |
-| Big quality drop then recovery | self-judge drift | pin `RSI_JUDGE_EVAL_MODEL=base` (or `RSI_JUDGE_MODEL=base`); compare grounded rates first |
+| Big quality drop then recovery | self-judge drift | pin `judge.eval_model: base` (or `judge.model: base`); compare grounded rates first |
 
 ## Limits
 

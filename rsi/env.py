@@ -136,20 +136,6 @@ def _parse_bool(key: str, raw: str) -> bool:
     raise ConfigError(f"Invalid boolean for {key}: {raw!r} (expected true/false)")
 
 
-def _parse_int(key: str, raw: str) -> int:
-    try:
-        return int(raw.strip())
-    except ValueError as exc:
-        raise ConfigError(f"Invalid integer for {key}: {raw!r}") from exc
-
-
-def _parse_float(key: str, raw: str) -> float:
-    try:
-        return float(raw.strip())
-    except ValueError as exc:
-        raise ConfigError(f"Invalid float for {key}: {raw!r}") from exc
-
-
 def _parse_opt_str(raw: str) -> str | None:
     stripped = raw.strip()
     if not stripped or stripped.lower() in _NULL_VALUES:
@@ -157,76 +143,20 @@ def _parse_opt_str(raw: str) -> str | None:
     return stripped
 
 
-def _parse_opt_bool(key: str, raw: str) -> bool | None:
-    stripped = raw.strip()
-    if not stripped or stripped.lower() in _NULL_VALUES:
-        return None
-    return _parse_bool(key, raw)
-
-
-# Each entry maps ENV_VAR -> (dot_path_in_RSIConfig, type_kind).
+# Focused .env / shell overrides: credentials/Hub targets plus common local path/model swaps.
+# All training, LoRA, judge, and DPO hyperparameters live in configs/*.yaml.
 ENV_MAP: dict[str, tuple[str, str]] = {
     # Hugging Face Hub & publishing
     "RSI_HUB_PUSH": ("hub.push", "bool"),
     "RSI_HUB_PRIVATE": ("hub.private", "bool"),
     "RSI_HUB_DATASET_REPO": ("hub.dataset_repo", "opt_str"),
     "RSI_HUB_MODEL_REPO": ("hub.model_repo", "opt_str"),
-    "RSI_HUB_TOKEN_ENV": ("hub.token_env", "str"),
-    # Run & top-level
-    "RSI_RUN_NAME": ("run_name", "str"),
+    # Optional local overrides
     "RSI_WORKDIR": ("workdir", "str"),
+    "RSI_RUN_NAME": ("run_name", "str"),
     "RSI_BASE_MODEL": ("base_model", "str"),
-    "RSI_ITERATIONS": ("iterations", "int"),
-    "RSI_TASKS_PER_ITERATION": ("tasks_per_iteration", "int"),
-    "RSI_SEED": ("seed", "int"),
-    # Chat template / thinking mode
-    "RSI_SYSTEM_PROMPT": ("chat.system_prompt", "opt_raw_str"),
-    "RSI_ENABLE_THINKING": ("chat.enable_thinking", "opt_bool"),
-    "RSI_REASONING_EFFORT": ("chat.reasoning_effort", "opt_str"),
-    # Datasets
     "RSI_DATA_SEED": ("data.seed", "str"),
     "RSI_DATA_EVAL": ("data.eval", "str"),
-    "RSI_DATA_TEST": ("data.test", "opt_str"),
-    "RSI_DATA_PROBES": ("data.probes", "opt_str"),
-    "RSI_DATA_GENERAL": ("data.general", "opt_str"),
-    "RSI_DATA_SEED_SPLIT": ("data.seed_split", "str"),
-    "RSI_DATA_EVAL_SPLIT": ("data.eval_split", "str"),
-    "RSI_DATA_TEST_SPLIT": ("data.test_split", "str"),
-    "RSI_DATA_PROBES_SPLIT": ("data.probes_split", "opt_str"),
-    "RSI_DATA_PROMPT_FIELD": ("data.prompt_field", "str"),
-    "RSI_DATA_REFERENCE_FIELD": ("data.reference_field", "str"),
-    "RSI_EVAL_PASS_K": ("data.eval_pass_k", "int"),
-    # Judge
-    "RSI_JUDGE_MODEL": ("judge.model", "str"),
-    "RSI_JUDGE_EVAL_MODEL": ("judge.eval_model", "opt_str"),
-    "RSI_JUDGE_EVAL_SHOW_REFERENCE": ("judge.eval_show_reference", "bool"),
-    # Generation / hardware
-    "RSI_GENERATE_BACKEND": ("generate.backend", "str"),
-    "RSI_GENERATE_NUM_SAMPLES": ("generate.num_samples", "int"),
-    "RSI_GENERATE_BATCH_SIZE": ("generate.batch_size", "int"),
-    "RSI_GENERATE_DTYPE": ("generate.dtype", "str"),
-    "RSI_TRUST_REMOTE_CODE": ("generate.trust_remote_code", "bool"),
-    # Training / hardware
-    "RSI_TRAIN_BACKEND": ("train.backend", "str"),
-    "RSI_TRAIN_RESUME_FROM": ("train.resume_from", "str"),
-    "RSI_TRAIN_CUMULATIVE": ("train.cumulative", "bool"),
-    "RSI_TRAIN_LOAD_IN_4BIT": ("train.load_in_4bit", "bool"),
-    "RSI_TRAIN_MAX_SEQ_LENGTH": ("train.max_seq_length", "int"),
-    "RSI_TRAIN_BATCH_SIZE": ("train.batch_size", "int"),
-    "RSI_TRAIN_GRAD_ACCUM": ("train.grad_accum", "int"),
-    "RSI_TRAIN_EPOCHS": ("train.epochs", "float"),
-    "RSI_TRAIN_MAX_STEPS": ("train.max_steps", "int"),
-    "RSI_TRAIN_LR": ("train.lr", "float"),
-    "RSI_TRAIN_R": ("train.r", "int"),
-    "RSI_TRAIN_SEED": ("train.seed", "int"),
-    "RSI_TRAIN_WARMUP_RATIO": ("train.warmup_ratio", "float"),
-    "RSI_TRAIN_MERGE": ("train.merge", "bool"),
-    "RSI_TRAIN_MIN_DISTINCT_2": ("train.min_distinct_2", "float"),
-    "RSI_TRAIN_MIN_JUDGE_PARSE_RATE": ("train.min_judge_parse_rate", "float"),
-    "RSI_TRAIN_PREFERENCE_ENABLED": ("train.preference.enabled", "bool"),
-    "RSI_TRAIN_PREFERENCE_METHOD": ("train.preference.method", "str"),
-    "RSI_TRAIN_PREFERENCE_ON_POLICY": ("train.preference.on_policy", "bool"),
-    "RSI_TRAIN_PREFERENCE_NLL_ALPHA": ("train.preference.nll_alpha", "float"),
 }
 
 
@@ -250,20 +180,9 @@ def apply_env_overrides(
             continue
         if kind == "bool":
             value: Any = _parse_bool(key, raw)
-        elif kind == "int":
-            value = _parse_int(key, raw)
-        elif kind == "float":
-            value = _parse_float(key, raw)
         elif kind == "opt_str":
             value = _parse_opt_str(raw)
-        elif kind == "opt_raw_str":
-            stripped = raw.strip()
-            value = None if (not stripped or stripped.lower() in _NULL_VALUES) else raw
-        elif kind == "opt_bool":
-            value = _parse_opt_bool(key, raw)
         else:
             value = raw.strip()
         _set_nested(cfg, attr_path, value)
-        if key == "RSI_SEED" and not env.get("RSI_TRAIN_SEED"):
-            cfg.train.seed = value
     return cfg

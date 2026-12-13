@@ -34,7 +34,7 @@ def test_dotenv_auto_discovery_and_shell_precedence(
 ):
     (tmp_path / ".env").write_text(
         "HF_TOKEN=hf_from_dotenv\n"
-        "RSI_ITERATIONS=7\n"
+        "RSI_RUN_NAME=from-dotenv\n"
         "RSI_HUB_DATASET_REPO=alice/data\n"
         "RSI_HUB_MODEL_REPO=alice/model\n"
         "RSI_HUB_PUSH=true\n"
@@ -46,12 +46,12 @@ def test_dotenv_auto_discovery_and_shell_precedence(
     cfg_copy.write_text(Path("configs/rsi.yaml").read_text())
 
     # Shell env var overrides .env
-    monkeypatch.setenv("RSI_ITERATIONS", "5")
+    monkeypatch.setenv("RSI_RUN_NAME", "from-shell")
     monkeypatch.chdir(tmp_path)
 
     cfg = load_config(cfg_copy)
     assert os.environ["HF_TOKEN"] == "hf_from_dotenv"
-    assert cfg.iterations == 5  # shell beats .env
+    assert cfg.run_name == "from-shell"  # shell beats .env
     assert cfg.hub.push is True
     assert cfg.hub.dataset_repo == "alice/data"
     assert cfg.hub.model_repo == "alice/model"
@@ -64,42 +64,37 @@ def test_dotenv_auto_discovery_and_shell_precedence(
     assert "hf_from_dotenv" not in str(config_dict(cfg))
 
 
-def test_env_overrides_types_nulls_and_seed_sync(tmp_path):
+def test_env_overrides_hub_and_local_paths(tmp_path):
     env_file = tmp_path / "custom.env"
     env_file.write_text(
-        "RSI_SEED=42\n"
-        "RSI_ENABLE_THINKING=true\n"
-        "RSI_REASONING_EFFORT=high\n"
-        "RSI_DATA_PROBES=none\n"
-        "RSI_JUDGE_EVAL_MODEL=base\n"
-        "RSI_GENERATE_BACKEND=vllm\n"
-        "RSI_TRAIN_BACKEND=transformers\n"
-        "RSI_TRAIN_LOAD_IN_4BIT=true\n"
-        "RSI_TRAIN_EPOCHS=3.5\n"
-        "RSI_TRAIN_LR=0.0001\n"
-        "RSI_TRAIN_PREFERENCE_ENABLED=true\n"
+        "RSI_HUB_PUSH=true\n"
+        "RSI_HUB_PRIVATE=false\n"
+        "RSI_HUB_DATASET_REPO=alice/ds\n"
+        "RSI_HUB_MODEL_REPO=none\n"
+        "RSI_WORKDIR=/tmp/rsi-runs\n"
+        "RSI_RUN_NAME=exp-1\n"
+        "RSI_BASE_MODEL=Qwen/Qwen2.5-7B-Instruct\n"
+        "RSI_DATA_SEED=data/custom_seed.jsonl\n"
+        "RSI_DATA_EVAL=data/custom_eval.jsonl\n"
     )
     cfg = load_config("configs/rsi.yaml", env_file=env_file)
-    assert cfg.seed == 42
-    assert cfg.train.seed == 42
-    assert cfg.chat.enable_thinking is True
-    assert cfg.chat.reasoning_effort == "high"
-    assert cfg.data.probes is None
-    assert cfg.judge.eval_model == "base"
-    assert cfg.generate.backend == "vllm"
-    assert cfg.train.backend == "transformers"
-    assert cfg.train.load_in_4bit is True
-    assert cfg.train.epochs == 3.5
-    assert cfg.train.lr == 0.0001
-    assert cfg.train.preference.enabled is True
+    assert cfg.hub.push is True
+    assert cfg.hub.private is False
+    assert cfg.hub.dataset_repo == "alice/ds"
+    assert cfg.hub.model_repo is None
+    assert cfg.workdir == "/tmp/rsi-runs"
+    assert cfg.run_name == "exp-1"
+    assert cfg.base_model == "Qwen/Qwen2.5-7B-Instruct"
+    assert cfg.data.seed == "data/custom_seed.jsonl"
+    assert cfg.data.eval == "data/custom_eval.jsonl"
 
 
 def test_invalid_env_values_and_missing_env_file_raise(tmp_path):
     cfg = load_config("configs/rsi.yaml", use_env=False)
-    with pytest.raises(ConfigError, match="RSI_ITERATIONS"):
-        apply_env_overrides(cfg, {"RSI_ITERATIONS": "not-an-int"})
     with pytest.raises(ConfigError, match="RSI_HUB_PUSH"):
         apply_env_overrides(cfg, {"RSI_HUB_PUSH": "maybe"})
+    with pytest.raises(ConfigError, match="RSI_HUB_PRIVATE"):
+        apply_env_overrides(cfg, {"RSI_HUB_PRIVATE": "nope"})
     with pytest.raises(ConfigError, match="Env file not found"):
         load_dotenv(tmp_path / "does-not-exist.env")
 
@@ -153,15 +148,14 @@ def test_start_sh_roundtrip_unescapes_and_preserves_custom_keys(tmp_path):
     env_path = tmp_path / "wizard.env"
     env_path.write_text(
         'HF_TOKEN=hf_existing # trailing comment\n'
-        'RSI_SYSTEM_PROMPT="Say \\"hi\\" directly."\n'
-        'RSI_TRAIN_PREFERENCE_NLL_ALPHA=0.25\n'
+        'RSI_RUN_NAME="exp \\"alpha\\""\n'
         'MY_CUSTOM_KEY=keep_me\n'
     )
     # Feed Enter for every prompt (defaults keep existing values and skip optional sections).
     script = Path(__file__).parents[1] / "start.sh"
     proc = subprocess.run(
         ["bash", str(script), "--env-only", "--env-file", str(env_path)],
-        input="\n" * 20,
+        input="\n" * 12,
         text=True,
         capture_output=True,
         check=True,
@@ -169,8 +163,7 @@ def test_start_sh_roundtrip_unescapes_and_preserves_custom_keys(tmp_path):
     assert proc.returncode == 0
     parsed = parse_dotenv(env_path.read_text())
     assert parsed["HF_TOKEN"] == "hf_existing"
-    assert parsed["RSI_SYSTEM_PROMPT"] == 'Say "hi" directly.'
-    assert parsed["RSI_TRAIN_PREFERENCE_NLL_ALPHA"] == "0.25"
+    assert parsed["RSI_RUN_NAME"] == 'exp "alpha"'
     assert parsed["MY_CUSTOM_KEY"] == "keep_me"
     # Blank unset keys must not overwrite YAML defaults
     assert parsed["RSI_WORKDIR"] == ""
