@@ -88,6 +88,36 @@ class ProposeCfg:
 
 
 @dataclass
+class GatherCfg:
+    # Opt-in external information gateway inside `iterate` (always usable via `rsi gather`).
+    enabled: bool = False
+    # Active sources: web | arxiv | wikipedia | github | urls | local
+    sources: list[str] = field(
+        default_factory=lambda: ["web", "arxiv", "wikipedia", "local"]
+    )
+    # auto | serpapi | tavily | brave | exa | serper | searxng
+    # Web search ONLY runs if a matching API key/URL env var is set; otherwise skipped.
+    web_provider: str = "auto"
+    topics: list[str] = field(default_factory=list)
+    urls: list[str] = field(default_factory=list)
+    local_paths: list[str] = field(default_factory=list)
+    github_repos: list[str] = field(default_factory=list)
+    # Generate targeted search queries from low-scoring/failed tasks of the prior iteration.
+    from_failures: bool = True
+    queries_per_iteration: int = 4
+    max_results_per_source: int = 3
+    max_docs: int = 8
+    tasks_per_doc: int = 2
+    max_tasks: int = 12
+    max_excerpt_chars: int = 3000
+    fetch_web_pages: bool = False
+    # Context distillation: show fetched source excerpt during gathered rollouts & judging,
+    # then strip it from SFT/DPO prompts so the weights internalize the new knowledge.
+    distill_open_book: bool = True
+    timeout: int = 15
+
+
+@dataclass
 class DataCfg:
     seed: str = "data/seed.jsonl"
     eval: str = "data/eval.jsonl"
@@ -203,6 +233,7 @@ class RSIConfig:
     judge: JudgeCfg = field(default_factory=JudgeCfg)
     select: SelectCfg = field(default_factory=SelectCfg)
     propose: ProposeCfg = field(default_factory=ProposeCfg)
+    gather: GatherCfg = field(default_factory=GatherCfg)
     data: DataCfg = field(default_factory=DataCfg)
     train: TrainCfg = field(default_factory=TrainCfg)
     hub: HubCfg = field(default_factory=HubCfg)
@@ -286,6 +317,41 @@ def validate_config(cfg: RSIConfig) -> None:
         errors.append("propose.num_tasks must be >= 1 when propose.enabled is true")
     if cfg.propose.min_mean_score > cfg.propose.max_mean_score:
         errors.append("propose.min_mean_score cannot exceed propose.max_mean_score")
+    valid_gather_sources = {"web", "arxiv", "wikipedia", "github", "urls", "local"}
+    bad_sources = sorted(
+        {str(s).strip().lower() for s in cfg.gather.sources} - valid_gather_sources
+    )
+    if bad_sources:
+        errors.append(
+            f"gather.sources contains unknown source(s): {', '.join(bad_sources)}"
+        )
+    valid_web_providers = {
+        "auto",
+        "serpapi",
+        "tavily",
+        "brave",
+        "exa",
+        "serper",
+        "searxng",
+    }
+    if cfg.gather.web_provider.strip().lower() not in valid_web_providers:
+        errors.append(
+            "gather.web_provider must be auto, serpapi, tavily, brave, exa, serper or searxng"
+        )
+    if cfg.gather.queries_per_iteration < 1:
+        errors.append("gather.queries_per_iteration must be >= 1")
+    if cfg.gather.max_results_per_source < 1:
+        errors.append("gather.max_results_per_source must be >= 1")
+    if cfg.gather.max_docs < 1:
+        errors.append("gather.max_docs must be >= 1")
+    if cfg.gather.tasks_per_doc < 1:
+        errors.append("gather.tasks_per_doc must be >= 1")
+    if cfg.gather.max_tasks < 1:
+        errors.append("gather.max_tasks must be >= 1")
+    if cfg.gather.max_excerpt_chars < 200:
+        errors.append("gather.max_excerpt_chars must be >= 200")
+    if cfg.gather.timeout < 1:
+        errors.append("gather.timeout must be >= 1")
     if not (0 <= cfg.data.general_ratio < 1):
         errors.append("data.general_ratio must be in [0, 1)")
     if not (0 <= cfg.data.max_reference_ratio <= 1):

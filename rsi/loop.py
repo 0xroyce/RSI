@@ -40,10 +40,11 @@ from .evaluate import (
     probe_model,
     score_eval_responses,
 )
+from .gather import gather_tasks
 from .hub import publish_iteration, run_card
 from .judge import Judge
 from .metrics import mean, ratio, std
-from .prompts import is_hedged, is_refusal
+from .prompts import distill_open_book_prompt, is_hedged, is_refusal
 from .scoring import combine_scores, quality_from_metrics
 from .train import train_preference, train_sft, unsloth_available
 
@@ -185,6 +186,7 @@ class RSILoop:
         self.baseline_probe_refusal: float | None = None
         self.candidate_sft: list[dict[str, Any]] = []
         self.pairs: list[dict[str, Any]] = []
+        self.recent_failures: list[dict[str, Any]] = []
 
         self.seed_tasks = load_tasks(
             cfg.data.seed,
@@ -328,7 +330,7 @@ class RSILoop:
                 extra = [
                     t
                     for t in read_jsonl(tasks_file)
-                    if t.get("source") == "model-proposal"
+                    if t.get("source") in {"model-proposal", "gathered"}
                 ]
                 self.task_pool = dedupe_tasks(
                     [*self.task_pool, *extra],
@@ -424,8 +426,23 @@ class RSILoop:
         batch: list[list[dict[str, str]]] = []
         index: list[tuple[dict[str, Any], int]] = []
         for task in tasks:
+            excerpt = (task.get("meta") or {}).get("source_excerpt")
+            distill = bool(
+                self.cfg.gather.distill_open_book
+                and task.get("source") == "gathered"
+                and isinstance(excerpt, str)
+                and excerpt.strip()
+            )
             for sample_idx in range(samples):
-                batch.append([{"role": "user", "content": task["prompt"]}])
+                # Context distillation: feed open-book excerpt for half the rollouts
+                # (all if samples==1), but always store clean closed-book prompt in rows.
+                use_open_book = distill and (samples == 1 or sample_idx % 2 == 0)
+                user_content = (
+                    distill_open_book_prompt(task["prompt"], excerpt)
+                    if use_open_book
+                    else task["prompt"]
+                )
+                batch.append([{"role": "user", "content": user_content}])
                 index.append((task, sample_idx))
         started = time.time()
         _seed_backends(self.cfg.seed + iteration * 100 + seed_offset)
@@ -448,6 +465,7 @@ class RSILoop:
                     "checks": task.get("checks"),
                     "bucket": task.get("bucket", "unspecified"),
                     "source": task.get("source", "seed"),
+                    "meta": task.get("meta") or {},
                     "response": response,
                     "sample_idx": sample_idx,
                     "iteration": iteration,
@@ -481,6 +499,7 @@ class RSILoop:
                     "prompt": row.get("prompt"),
                     "response": row.get("response"),
                     "reference": row.get("reference"),
+                    "source_context": (row.get("meta") or {}).get("source_excerpt"),
                 }
             )
         results = judge.score_batch(items)
@@ -754,6 +773,8 @@ class RSILoop:
         for rel in (
             "dpo.jsonl",
             "probe_rows.jsonl",
+            "gathered_docs.jsonl",
+            "gathered_tasks.jsonl",
             "hub.json",
             "train/sft/training_meta.json",
             "train/preference/preference_meta.json",
@@ -777,9 +798,29 @@ class RSILoop:
         off_policy_pairs: list[dict[str, Any]] = []
         try:
             fresh_tasks: list[dict[str, Any]] = []
+            gathered_count = 0
+            if self.cfg.gather.enabled:
+                _seed_backends(self.cfg.seed + iteration * 100 + 2)
+                gathered, gathered_docs = gather_tasks(
+                    engine,
+                    self.cfg,
+                    iteration=iteration,
+                    failed_tasks=self.recent_failures,
+                    against_eval=self.held_out,
+                    against_pool=self.task_pool,
+                )
+                if gathered_docs:
+                    write_jsonl(
+                        iter_dir / "gathered_docs.jsonl",
+                        [doc.to_dict() for doc in gathered_docs],
+                    )
+                if gathered:
+                    write_jsonl(iter_dir / "gathered_tasks.jsonl", gathered)
+                    fresh_tasks.extend(gathered)
+                    gathered_count = len(gathered)
             if self.cfg.propose.enabled:
                 _seed_backends(self.cfg.seed + iteration * 100 + 1)
-                fresh_tasks = propose_tasks(
+                proposed = propose_tasks(
                     engine,
                     judge,
                     self.cfg,
@@ -788,6 +829,8 @@ class RSILoop:
                     self.rng,
                     against_eval=self.held_out,
                 )
+                fresh_tasks.extend(proposed)
+            if fresh_tasks:
                 fresh_tasks = exclude_eval_leakage(
                     fresh_tasks,
                     self.held_out,
@@ -853,6 +896,21 @@ class RSILoop:
                 not (row.get("judge") or {}).get("parse_ok", False) for row in judged
             ),
         }
+
+        # Collect low-scoring / failed tasks for next iteration's failure-driven search.
+        next_failures: list[dict[str, Any]] = []
+        seen_fail_ids: set[str] = set()
+        for row in judged:
+            tid = str(row.get("task_id") or "")
+            if not tid or tid in seen_fail_ids:
+                continue
+            g_pass = (row.get("grounded") or {}).get("passed")
+            score_val = row.get("score")
+            if g_pass is False or (
+                score_val is not None and float(score_val) < self.cfg.select.min_score
+            ):
+                seen_fail_ids.add(tid)
+                next_failures.append({"id": tid, "prompt": row.get("prompt")})
 
         new_sft = build_sft_from_judged(
             judged,
@@ -977,6 +1035,7 @@ class RSILoop:
             self.current_model = str(final_model)
             self.task_pool = next_task_pool
             self.candidate_sft = next_candidate_sft
+            self.recent_failures = next_failures[:12]
             if self.cfg.train.preference.enabled and not self.cfg.train.preference.on_policy:
                 self.pairs = combined_pairs
             if quality is not None and (
@@ -1005,6 +1064,7 @@ class RSILoop:
             "preference": preference_meta,
             "sft_rows": len(combined_sft),
             "preference_pairs": len(combined_pairs),
+            "gathered_tasks": gathered_count,
             "quality": quality,
             "kept": kept,
             "rollback_reason": rollback_reason,

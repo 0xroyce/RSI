@@ -47,6 +47,7 @@ THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 OPEN_THINK_RE = re.compile(r"<think>", re.IGNORECASE)
 CLOSE_THINK_RE = re.compile(r"</think>", re.IGNORECASE)
 ANSWER_CLOSE_RE = re.compile(r"</answer>", re.IGNORECASE)
+SOURCE_CLOSE_RE = re.compile(r"</source>", re.IGNORECASE)
 
 CRITERIA_DESCRIPTIONS = {
     "correctness": "factually or logically correct; no wrong claims",
@@ -123,6 +124,10 @@ def criteria_block(weights: dict[str, float]) -> str:
     return "\n".join(lines)
 
 
+def _escape_source(text: str) -> str:
+    return SOURCE_CLOSE_RE.sub("&lt;/source&gt;", text or "")
+
+
 def judge_messages(
     prompt: str,
     response: str,
@@ -130,6 +135,7 @@ def judge_messages(
     grounded: bool | None = None,
     weights: dict[str, float] | None = None,
     extra_rubric: str = "",
+    source_context: str | None = None,
 ) -> list[dict[str, str]]:
     del grounded  # Keep judge blind to deterministic checks to prevent calibration leakage.
     weights = weights or {
@@ -139,6 +145,13 @@ def judge_messages(
         "no_hedging": 0.2,
     }
     keys = ", ".join(f'"{name}"' for name in weights)
+    source_block = ""
+    if source_context:
+        safe_source = _escape_source(source_context)
+        source_block = (
+            f"\nRETRIEVED SOURCE CONTEXT (authoritative factual ground truth):\n"
+            f"<source>\n{safe_source}\n</source>\n"
+        )
     reference_block = ""
     if reference:
         reference_block = (
@@ -148,7 +161,7 @@ def judge_messages(
     safe_response = _escape_answer(response)
     user = f"""TASK:
 {prompt}
-{reference_block}
+{source_block}{reference_block}
 CANDIDATE ANSWER:
 <answer>
 {safe_response}
@@ -257,6 +270,95 @@ Output exactly {n} lines in this shape:
     ]
 
 
+def query_messages(
+    domain: str,
+    topics: list[str],
+    failed_tasks: list[dict[str, Any]],
+    n: int,
+) -> list[dict[str, str]]:
+    """Ask the model to propose targeted search queries for missing knowledge."""
+    failed_lines = [
+        f"- {str(t.get('prompt') or '')[:220]}"
+        for t in failed_tasks
+        if t.get("prompt")
+    ]
+    failed_block = "\n".join(failed_lines) if failed_lines else "(none)"
+    topics_block = ", ".join(topics) if topics else "(none)"
+    system = (
+        "You generate concise, specific search queries to gather factual external "
+        "knowledge (docs, papers, specifications, worked examples). "
+        "Output JSON Lines only: one {\"query\": \"...\"} object per line."
+    )
+    user = f"""Domain: {domain}
+Seed topics: {topics_block}
+
+Tasks the model recently struggled with or failed:
+{failed_block}
+
+Propose {n} focused search queries (3–10 words each) to retrieve authoritative external
+information that fills these knowledge gaps. Do not repeat the seed topics verbatim.
+
+Output exactly {n} lines:
+{{"query": "..."}}"""
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def gather_task_messages(
+    *,
+    title: str,
+    url: str,
+    source: str,
+    excerpt: str,
+    n: int,
+) -> list[dict[str, str]]:
+    """Synthesize self-contained, source-grounded tasks from a fetched document excerpt."""
+    safe_excerpt = _escape_source(excerpt)
+    system = (
+        "You turn authoritative source documents into self-contained, closed-book training "
+        "tasks. Every answer and check MUST be strictly supported by the source excerpt. "
+        "Output JSON Lines only: one JSON object per line, no prose, no fences."
+    )
+    user = f"""SOURCE ({source}): {title}
+URL: {url or "(local)"}
+<source>
+{safe_excerpt}
+</source>
+
+Create {n} NEW self-contained tasks grounded strictly in the source above.
+Rules:
+- Each prompt must be answerable WITHOUT seeing the source excerpt (never say "according to the passage" or "in the text above").
+- Name the exact library, algorithm, paper, protocol, or concept inside the prompt so it stands alone.
+- Prefer tasks with a crisp, factual, verifiable answer.
+- For numeric/single-token answers, add "checks": {{"type": "exact", "answer": "<answer>"}}.
+- For Python/API coding tasks, add "checks": {{"type": "python", "test": "<assert statements>"}} (no external I/O).
+- "reference" must be a concise, direct, unhedged answer strictly supported by the source.
+
+Output exactly {n} lines in this shape:
+{{"prompt": "...", "reference": "...", "checks": {{...}} or null}}"""
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def distill_open_book_prompt(prompt: str, source_excerpt: str) -> str:
+    """Wrap a gathered prompt with its source excerpt for open-book teacher rollouts.
+
+    The source block is stripped before saving SFT/DPO rows so the model distills the
+    retrieved knowledge into its closed-book weights.
+    """
+    safe_excerpt = _escape_source(source_excerpt)
+    return (
+        f"REFERENCE MATERIAL (use for factual accuracy, but write a direct, standalone "
+        f"answer that does NOT mention 'the provided text' or 'the reference material'):\n"
+        f"<source>\n{safe_excerpt}\n</source>\n\n"
+        f"TASK:\n{prompt}"
+    )
+
+
 def _iter_json_objects(text: str) -> list[dict[str, Any]]:
     """Find all top-level balanced JSON objects in arbitrary model output."""
     found: list[dict[str, Any]] = []
@@ -298,7 +400,7 @@ def extract_json_object(text: str) -> dict[str, Any] | None:
     return objects[-1]
 
 
-def parse_json_lines(text: str) -> list[dict[str, Any]]:
+def parse_json_lines(text: str, *, required_key: str = "prompt") -> list[dict[str, Any]]:
     """Parse JSONL, JSON arrays, or pretty-printed JSON objects from model output."""
     visible = strip_thinking(text or "")
     if not visible:
@@ -307,17 +409,16 @@ def parse_json_lines(text: str) -> list[dict[str, Any]]:
     if not clean:
         return []
 
+    def _valid(obj: Any) -> bool:
+        return isinstance(obj, dict) and isinstance(obj.get(required_key), str)
+
     rows: list[dict[str, Any]] = []
     # Fast path: whole text is a valid JSON array or single JSON object.
     try:
         whole = json.loads(clean)
         if isinstance(whole, list):
-            return [
-                item
-                for item in whole
-                if isinstance(item, dict) and isinstance(item.get("prompt"), str)
-            ]
-        if isinstance(whole, dict) and isinstance(whole.get("prompt"), str):
+            return [item for item in whole if _valid(item)]
+        if _valid(whole):
             return [whole]
     except json.JSONDecodeError:
         pass
@@ -339,12 +440,12 @@ def parse_json_lines(text: str) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             pos = start + 1
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("prompt"), str):
+        if _valid(obj):
             rows.append(obj)
             pos = end
         elif isinstance(obj, list):
             for item in obj:
-                if isinstance(item, dict) and isinstance(item.get("prompt"), str):
+                if _valid(item):
                     rows.append(item)
             pos = end
         else:

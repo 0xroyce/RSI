@@ -254,6 +254,7 @@ class Judge:
                 reference=item.get("reference"),
                 weights=self.weights,
                 extra_rubric=self.cfg.extra_rubric,
+                source_context=item.get("source_context"),
             )
             for item in items
         ]

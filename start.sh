@@ -210,6 +210,13 @@ RSI_BASE_MODEL="$(read_existing RSI_BASE_MODEL "")"
 RSI_DATA_SEED="$(read_existing RSI_DATA_SEED "")"
 RSI_DATA_EVAL="$(read_existing RSI_DATA_EVAL "")"
 
+SERPAPI_API_KEY="$(read_existing SERPAPI_API_KEY "")"
+TAVILY_API_KEY="$(read_existing TAVILY_API_KEY "")"
+BRAVE_API_KEY="$(read_existing BRAVE_API_KEY "")"
+EXA_API_KEY="$(read_existing EXA_API_KEY "")"
+SERPER_API_KEY="$(read_existing SERPER_API_KEY "")"
+SEARXNG_URL="$(read_existing SEARXNG_URL "")"
+
 # 2. Hugging Face auth & Hub
 echo "--- Hugging Face & Publishing ---"
 HF_TOKEN="$(prompt_secret "HF_TOKEN (needed for gated models or Hub push)" "$HF_TOKEN")"
@@ -236,7 +243,18 @@ else
 fi
 echo
 
-# 3. Optional local overrides
+# 3. Optional web search API (auto-detected; skipped when none are set)
+if prompt_yes_no "Configure an optional web search API key for 'rsi gather' (SerpAPI / Tavily / Brave / Exa / Serper / SearXNG)?" "n"; then
+  SERPAPI_API_KEY="$(prompt_secret "SERPAPI_API_KEY (SerpAPI)" "$SERPAPI_API_KEY")"
+  TAVILY_API_KEY="$(prompt_secret "TAVILY_API_KEY (Tavily)" "$TAVILY_API_KEY")"
+  BRAVE_API_KEY="$(prompt_secret "BRAVE_API_KEY (Brave Search)" "$BRAVE_API_KEY")"
+  EXA_API_KEY="$(prompt_secret "EXA_API_KEY (Exa)" "$EXA_API_KEY")"
+  SERPER_API_KEY="$(prompt_secret "SERPER_API_KEY (Serper)" "$SERPER_API_KEY")"
+  SEARXNG_URL="$(prompt_val "SEARXNG_URL (self-hosted SearXNG URL)" "$SEARXNG_URL")"
+  echo
+fi
+
+# 4. Optional local overrides
 if prompt_yes_no "Override run paths, base model, or datasets locally?" "n"; then
   RSI_WORKDIR="$(prompt_val "Output directory (RSI_WORKDIR)" "$RSI_WORKDIR" "preset default: runs")"
   RSI_RUN_NAME="$(prompt_val "Run name (RSI_RUN_NAME)" "$RSI_RUN_NAME" "preset default")"
@@ -247,7 +265,7 @@ if prompt_yes_no "Override run paths, base model, or datasets locally?" "n"; the
 fi
 
 # Preserve any extra custom variables already in .env.
-MANAGED_RE='^(HF_TOKEN|RSI_HUB_(PUSH|PRIVATE|DATASET_REPO|MODEL_REPO)|RSI_(WORKDIR|RUN_NAME|BASE_MODEL)|RSI_DATA_(SEED|EVAL))='
+MANAGED_RE='^(HF_TOKEN|RSI_HUB_(PUSH|PRIVATE|DATASET_REPO|MODEL_REPO)|SERPAPI_API_KEY|TAVILY_API_KEY|BRAVE_API_KEY|EXA_API_KEY|SERPER_API_KEY|SEARXNG_URL|RSI_(WORKDIR|RUN_NAME|BASE_MODEL)|RSI_DATA_(SEED|EVAL))='
 EXTRA_LINES=""
 if [ -f "$ENV_FILE" ]; then
   EXTRA_LINES="$(grep -E '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE" | sed -e 's/^[[:space:]]*//' -e 's/^export[[:space:]]+//' | grep -Ev "$MANAGED_RE" || true)"
@@ -257,8 +275,8 @@ mkdir -p "$(dirname "$ENV_FILE")"
 TMP_ENV="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
 cat > "$TMP_ENV" <<EOF
 # Local runtime config (gitignored). Shell env vars override .env; .env overrides YAML presets.
-# All model/training/judge/DPO hyperparameters live in configs/*.yaml.
-# Leave any optional override blank to keep your YAML preset value.
+# All model/training/judge/DPO/gather settings live in configs/*.yaml.
+# Leave any optional variable blank to keep your YAML preset value.
 
 # --- Hugging Face auth & Hub publishing ---
 HF_TOKEN=$(format_env_val "$HF_TOKEN")
@@ -266,6 +284,14 @@ RSI_HUB_PUSH=$(format_env_val "$RSI_HUB_PUSH")
 RSI_HUB_PRIVATE=$(format_env_val "$RSI_HUB_PRIVATE")
 RSI_HUB_DATASET_REPO=$(format_env_val "$RSI_HUB_DATASET_REPO")
 RSI_HUB_MODEL_REPO=$(format_env_val "$RSI_HUB_MODEL_REPO")
+
+# --- Optional web search API (set any one to enable web search; if none set, web search is skipped) ---
+SERPAPI_API_KEY=$(format_env_val "$SERPAPI_API_KEY")
+TAVILY_API_KEY=$(format_env_val "$TAVILY_API_KEY")
+BRAVE_API_KEY=$(format_env_val "$BRAVE_API_KEY")
+EXA_API_KEY=$(format_env_val "$EXA_API_KEY")
+SERPER_API_KEY=$(format_env_val "$SERPER_API_KEY")
+SEARXNG_URL=$(format_env_val "$SEARXNG_URL")
 
 # --- Optional local overrides (blank = use YAML preset) ---
 RSI_WORKDIR=$(format_env_val "$RSI_WORKDIR")

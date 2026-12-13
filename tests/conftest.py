@@ -9,11 +9,25 @@ import rsi.env as rsi_env
 _ORIG_FIND_ENV_FILE = rsi_env.find_env_file
 
 
+_SECRET_ENV_KEYS = frozenset(
+    {
+        "HF_TOKEN",
+        "GITHUB_TOKEN",
+        "SERPAPI_API_KEY",
+        "TAVILY_API_KEY",
+        "BRAVE_API_KEY",
+        "EXA_API_KEY",
+        "SERPER_API_KEY",
+        "SEARXNG_URL",
+    }
+)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_user_dotenv(monkeypatch):
-    """Prevent a user's local .env or shell RSI_* vars from affecting unit tests."""
+    """Prevent a user's local .env or shell RSI_* / API key vars from affecting unit tests."""
     for key in list(os.environ):
-        if key.startswith("RSI_") or key == "HF_TOKEN":
+        if key.startswith("RSI_") or key in _SECRET_ENV_KEYS:
             monkeypatch.delenv(key, raising=False)
 
     def _explicit_only(env_file=None, *, config_path=None):

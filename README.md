@@ -8,10 +8,13 @@ retrained and re-measured on a fixed held-out eval.** No hand-labeling per itera
 checks, blind judge calibration, eval-leakage filtering, and rollback keep the loop honest.
 
 ```
-seed tasks ──► sample N answers ──► grounded checks + blind judge ──► select top-k
-     ▲                                                                      │
-     │                                                                      ▼
- new tasks ◄── model proposes tasks ◄── eval + probes ◄── merge ◄── SFT (+ optional DPO)
+external sources (web API / arXiv / Wikipedia / GitHub / URLs / local docs)
+       │ (optional `rsi gather` / `gather.enabled`)
+       ▼
+seed + gathered tasks ──► sample N answers (open-book distill + closed-book) ──► checks + judge ──► select top-k
+          ▲                                                                                               │
+          │                                                                                               ▼
+      new tasks ◄── propose + failure-driven gather ◄── eval + probes ◄── merge ◄── SFT (+ optional DPO)
 ```
 
 ## Why the loop is shaped this way
@@ -145,7 +148,10 @@ variables < CLI flags.
 | group | variables |
 |---|---|
 | Hugging Face & Hub | `HF_TOKEN`, `RSI_HUB_PUSH`, `RSI_HUB_PRIVATE`, `RSI_HUB_DATASET_REPO`, `RSI_HUB_MODEL_REPO` |
+| Web search API *(optional — set any one; if none set, web search is skipped)* | `SERPAPI_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`, `SERPER_API_KEY`, `SEARXNG_URL` |
 | Optional local overrides | `RSI_WORKDIR`, `RSI_RUN_NAME`, `RSI_BASE_MODEL`, `RSI_DATA_SEED`, `RSI_DATA_EVAL` |
+
+None of `HF_TOKEN` or the web search API keys are ever written into `runs/*/config.yaml` or `manifest.json`.
 
 ## Current model presets
 
@@ -197,8 +203,64 @@ A task is one JSON object per line:
 For HF datasets, set `data.prompt_field` / `data.reference_field` (and `seed_split` / `eval_split`)
 if the names differ.
 
-Both seed prompts and model-proposed tasks that are near-duplicates of eval prompts are removed
-automatically (`exclude_eval_leakage`), so self-generated data cannot quietly memorize the eval set.
+Both seed prompts, gathered tasks, and model-proposed tasks that are near-duplicates of eval/test/probe
+prompts are removed automatically (`exclude_eval_leakage`), so self-generated data cannot quietly
+memorize the eval set.
+
+## External Information Gateway (`rsi gather` & live `gather`)
+
+A closed-world RSI loop can sharpen reasoning and style, but cannot learn genuinely new facts or
+APIs outside the base weights. `rsi/gather.py` adds a pluggable external-knowledge gateway directly
+to the dataset / curriculum builder—using only Python's standard library (zero extra required
+dependencies):
+
+- **Web search APIs (auto-detected, strictly opt-in):** Checks `.env` / environment variables for any
+  configured provider (`SERPAPI_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`, `EXA_API_KEY`,
+  `SERPER_API_KEY`, `SEARXNG_URL`). **If no web search API is set, web search is cleanly skipped**
+  without making any network call or erroring. Set `gather.web_provider: auto` (default) or pin a
+  specific provider (e.g. `serpapi`).
+- **Keyless sources (no API key needed):**
+  - `arxiv` — arXiv Atom API paper abstracts & metadata
+  - `wikipedia` — Wikipedia search + plain-text intro extracts
+  - `github` — public `owner/repo` READMEs or repository keyword search (optionally uses `GITHUB_TOKEN` for higher rate limits)
+  - `urls` — direct HTTP(S) pages (strips HTML scripts/nav cleanly) or raw Markdown/text
+  - `local` — local files or directories (`.md`, `.txt`, `.rst`, `.py`, `.json`, `.yaml`, and `.pdf` if `pypdf` is installed), automatically chunked
+- **Context distillation & source-grounded judging:** Gathered tasks store their fetched
+  `meta.source_excerpt` and `meta.source_url`. When `gather.distill_open_book: true` (default),
+  the model gets the excerpt during half of its rollouts so it can answer genuinely new facts, the
+  judge fact-checks rollouts against `<source>...</source>`, and the excerpt is **stripped from the
+  final SFT/DPO prompt** so the new knowledge is distilled into closed-book weights.
+
+Run standalone as a dataset builder (inspectable before training):
+
+```bash
+# Fetch raw source docs only (no GPU / model load required)
+python -m rsi gather --config configs/rsi.yaml \
+  --topics "Qwen3.5 Gated DeltaNet" "TRL DPO loss_weights" \
+  --sources web arxiv wikipedia local --local sources/ \
+  --output data/docs.jsonl --docs-only
+
+# Fetch sources AND synthesize verified, leakage-filtered tasks
+python -m rsi gather --config configs/rsi.yaml \
+  --topics "Qwen3.5 Gated DeltaNet" \
+  --sources web arxiv wikipedia github --provider serpapi \
+  --output data/gathered.jsonl
+```
+
+Or enable live failure-driven gathering inside every RSI iteration in YAML:
+
+```yaml
+gather:
+  enabled: true
+  sources: [web, arxiv, wikipedia, local]
+  web_provider: auto          # auto | serpapi | tavily | brave | exa | serper | searxng
+  topics: ["Qwen3.5 architecture", "Unsloth LoRA"]
+  local_paths: []
+  urls: []
+  github_repos: []
+  from_failures: true         # generate search queries from low-scoring tasks of prior iter
+  distill_open_book: true     # open-book rollouts -> closed-book SFT/DPO distillation
+```
 
 ## Judging, selection, and calibration
 
@@ -381,6 +443,7 @@ All subcommands accept the global `--env-file PATH` and `--verbose` flags before
 ```bash
 ./start.sh [--env-only] [--env-file PATH]
 python -m rsi [--env-file .env] check    --config configs/rsi.yaml
+python -m rsi [--env-file .env] gather   --config configs/rsi.yaml --topics "..." --output data/gathered.jsonl [--docs-only]
 python -m rsi [--env-file .env] iterate  --config configs/rsi.yaml [--iterations N] [--push | --no-push] [--resume] [--setup-only]
 python -m rsi [--env-file .env] eval     --config configs/rsi.yaml --model runs/.../merged --data data/eval.jsonl
 python -m rsi [--env-file .env] probe    --config configs/rsi.yaml --model runs/.../merged
@@ -390,9 +453,11 @@ python -m rsi [--env-file .env] publish  --config configs/rsi.yaml --run-dir run
 ```
 
 `eval` and `probe` write metrics plus per-example rows (`.rows.jsonl`), so judge errors are
-inspectable. `train` accepts either chat-formatted `sft.jsonl` or `{prompt, response/reference}`
-files (and `--preference` trains DPO/ORPO on `dpo.jsonl`). `iterate --resume` continues an
-interrupted run from `summary.json` and kept iteration artifacts on disk.
+inspectable. `gather` builds source-grounded tasks from web search APIs (auto-detected from `.env`;
+skipped if none set) and keyless sources (`--docs-only` fetches docs without loading a model).
+`train` accepts either chat-formatted `sft.jsonl` or `{prompt, response/reference}` files (and
+`--preference` trains DPO/ORPO on `dpo.jsonl`). `iterate --resume` continues an interrupted run
+from `summary.json` and kept iteration artifacts on disk.
 
 ## Tests
 
@@ -407,13 +472,15 @@ If a globally installed pytest plugin misbehaves:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q
 ```
 
-The 89-test suite covers the judge parser (fenced/flat/prose/thinking-stripped JSON, NaN/partial
-rejection, batched order-swap), all check types and built-in dataset integrity, SFT/DPO selection
-(per-prompt replacement buffer, contradiction resolution, ground-truth protection), eval-leakage
-exclusion, on-policy DPO + NLL anchor, collapse/parse-rate rollback, `--resume`, `.env` loading and
-`start.sh` round-trip, engine middle-truncation and sampling, Hub checkpoint publishing, CLI flags,
-config validation, curriculum verification, and masking-part resolution. Tests are isolated from
-your local `.env` and do not require a GPU or model download.
+The test suite covers the judge parser (fenced/flat/prose/thinking-stripped JSON, NaN/partial
+rejection, batched order-swap), all check types and built-in dataset integrity, the external
+information gateway (all 6 web search APIs including SerpAPI, strict no-key skip guard, keyless
+arXiv/Wikipedia/GitHub/URL/local sources, context distillation), SFT/DPO selection (per-prompt
+replacement buffer, contradiction resolution, ground-truth protection), eval-leakage exclusion,
+on-policy DPO + NLL anchor, collapse/parse-rate rollback, `--resume`, `.env` loading and `start.sh`
+round-trip, engine middle-truncation and sampling, Hub checkpoint publishing, CLI flags, config
+validation, curriculum verification, and masking-part resolution. Tests are isolated from your
+local `.env` and do not require a GPU or model download.
 
 ## Troubleshooting
 

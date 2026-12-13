@@ -19,6 +19,12 @@ from .data import (
 from .engine import make_engine
 from .env import load_dotenv
 from .evaluate import evaluate_model, probe_model
+from .gather import (
+    WEB_PROVIDER_ENVS,
+    available_web_providers,
+    gather_documents,
+    gather_tasks,
+)
 from .loop import _seed_backends, judge_for
 from .prompts import is_hedged, is_refusal
 from .scoring import quality_from_metrics
@@ -126,8 +132,27 @@ def cmd_check(args: argparse.Namespace) -> int:
             f"hub.push=true and {cfg.hub.token_env} is unset (will rely on cached `hf auth login`)"
         )
 
+    web_apis = available_web_providers()
+    if cfg.gather.enabled and cfg.gather.local_paths:
+        for lp in cfg.gather.local_paths:
+            if not Path(lp).exists():
+                warnings.append(f"gather local path not found: {lp}")
+    if (
+        cfg.gather.enabled
+        and "web" in cfg.gather.sources
+        and cfg.gather.web_provider != "auto"
+        and cfg.gather.web_provider not in web_apis
+    ):
+        env_name = WEB_PROVIDER_ENVS.get(cfg.gather.web_provider, "")
+        warnings.append(
+            f"gather.web_provider={cfg.gather.web_provider!r} is not configured ({env_name} unset); web search will be skipped"
+        )
+
     print(f"base_model: {cfg.base_model}")
     print(f"hf_token set: {has_token}")
+    print(
+        f"web search APIs: {', '.join(web_apis) if web_apis else 'none (web search skipped)'}"
+    )
     print(f"unsloth importable: {has_unsloth}")
     for warn in warnings:
         print(f"WARNING: {warn}")
@@ -357,6 +382,95 @@ def cmd_iterate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gather(args: argparse.Namespace) -> int:
+    cfg = _load_cfg(args)
+    if args.provider:
+        cfg.gather.web_provider = args.provider
+    if args.max_docs:
+        cfg.gather.max_docs = args.max_docs
+    if args.max_tasks:
+        cfg.gather.max_tasks = args.max_tasks
+    if args.tasks_per_doc:
+        cfg.gather.tasks_per_doc = args.tasks_per_doc
+    if args.fetch_pages:
+        cfg.gather.fetch_web_pages = True
+    validate_config(cfg)
+
+    sources = args.sources or list(cfg.gather.sources)
+    topics = args.topics or list(cfg.gather.topics)
+    urls = args.urls or list(cfg.gather.urls)
+    local_paths = args.local or list(cfg.gather.local_paths)
+    github_repos = args.github or list(cfg.gather.github_repos)
+
+    if args.docs_only:
+        docs = gather_documents(
+            cfg,
+            queries=topics,
+            sources=sources,
+            local_paths=local_paths,
+            urls=urls,
+            github_repos=github_repos,
+        )
+        rows = [doc.to_dict() for doc in docs]
+        if args.append and Path(args.output).exists():
+            rows = [*read_jsonl(args.output), *rows]
+        write_jsonl(args.output, rows)
+        print(f"wrote {len(rows)} source docs to {args.output}")
+        return 0
+
+    eval_tasks = load_tasks(
+        cfg.data.eval,
+        split=cfg.data.eval_split,
+        prompt_field=cfg.data.prompt_field,
+        reference_field=cfg.data.reference_field,
+    )
+    probe_tasks = (
+        load_tasks(
+            cfg.data.probes,
+            split=cfg.data.probes_split or cfg.data.seed_split,
+            prompt_field=cfg.data.prompt_field,
+            reference_field=cfg.data.reference_field,
+        )
+        if cfg.data.probes
+        else []
+    )
+    test_tasks = (
+        load_tasks(
+            cfg.data.test,
+            split=cfg.data.test_split,
+            prompt_field=cfg.data.prompt_field,
+            reference_field=cfg.data.reference_field,
+        )
+        if cfg.data.test
+        else []
+    )
+    existing_out = read_jsonl(args.output) if args.append and Path(args.output).exists() else []
+    _seed_backends(cfg.seed)
+    engine = make_engine(cfg, args.model or cfg.base_model)
+    try:
+        tasks, docs = gather_tasks(
+            engine,
+            cfg,
+            iteration=0,
+            against_eval=[*eval_tasks, *test_tasks, *probe_tasks],
+            against_pool=existing_out,
+            topics=topics,
+            sources=sources,
+            local_paths=local_paths,
+            urls=urls,
+            github_repos=github_repos,
+        )
+    finally:
+        engine.close()
+
+    out_rows = [*existing_out, *tasks] if args.append else tasks
+    write_jsonl(args.output, out_rows)
+    docs_path = Path(args.output).with_suffix(".docs.jsonl")
+    write_jsonl(docs_path, [doc.to_dict() for doc in docs])
+    print(f"wrote {len(out_rows)} tasks to {args.output} ({len(docs)} source docs -> {docs_path})")
+    return 0
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     cfg = _load_cfg(args)
     cfg.hub.push = True
@@ -439,6 +553,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="run preference training (DPO/ORPO) instead of SFT",
     )
     train.set_defaults(func=cmd_train)
+
+    gather = sub.add_parser(
+        "gather",
+        help="build source-grounded tasks from web search APIs and/or keyless sources",
+    )
+    gather.add_argument("--config", required=True)
+    gather.add_argument("--model", default=None)
+    gather.add_argument("--output", required=True, help="output JSONL path")
+    gather.add_argument("--topics", nargs="*", default=None, help="search topics/queries")
+    gather.add_argument(
+        "--sources",
+        nargs="*",
+        default=None,
+        help="subset of: web arxiv wikipedia github urls local",
+    )
+    gather.add_argument(
+        "--provider",
+        default=None,
+        help="web search provider: auto | serpapi | tavily | brave | exa | serper | searxng",
+    )
+    gather.add_argument("--url", dest="urls", action="append", default=None, help="direct URL to fetch (repeatable)")
+    gather.add_argument("--local", action="append", default=None, help="local file or directory (repeatable)")
+    gather.add_argument("--github", action="append", default=None, help="GitHub owner/repo (repeatable)")
+    gather.add_argument("--max-docs", type=int, default=None)
+    gather.add_argument("--max-tasks", type=int, default=None)
+    gather.add_argument("--tasks-per-doc", type=int, default=None)
+    gather.add_argument("--fetch-pages", action="store_true", help="also fetch full HTML pages for short web snippets")
+    gather.add_argument("--docs-only", action="store_true", help="only fetch source docs without loading a model")
+    gather.add_argument("--append", action="store_true", help="append deduplicated rows to --output")
+    gather.set_defaults(func=cmd_gather)
 
     publish = sub.add_parser("publish", help="push an existing run to HF")
     publish.add_argument("--config", required=True)
